@@ -11,8 +11,8 @@
     <RootNamespace>NaxTranslate</RootNamespace>
     <AssemblyName>Nax-Translate</AssemblyName>
     <Product>Nax-Translate</Product>
-    <Description>Desktop translator for Windows with DeepL Pro, Claude, ChatGPT and Gemini</Description>
-    <Version>1.5.4</Version>
+    <Description>Desktop translator for Windows with DeepL Pro and Gemini</Description>
+    <Version>1.6.0</Version>
     <Optimize>true</Optimize>
   </PropertyGroup>
 

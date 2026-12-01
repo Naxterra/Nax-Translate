@@ -1,4 +1,5 @@
-﻿using System.Threading;
+﻿using System.Globalization;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -17,21 +18,19 @@ public partial class MainWindow : Window
     CancellationTokenSource   _cts  = new();
     string?                   _token;
     bool                      _nextGen;
-    bool                      _claude;          // the Claude engine is picked instead of DeepL
-    bool                      _chatgpt;
     bool                      _gemini;
     bool                      _changingTone;
-    readonly IChatGptClient    _chatGpt;
-    readonly IChatGptClient    _geminiClient;
+    readonly IGeminiClient    _geminiClient;
     readonly CancellationTokenSource _lifetime = new();
-    int                       _chatGptConnectionVersion;
+    CancellationTokenSource?  _loginCts;
+    Task?                     _loginTask;
     int                       _geminiConnectionVersion;
     bool                      _busy;            // a translation is running right now
-    readonly ClaudeSession    _claudeSession;
     string                    _lastSrc = "";
-    string?                   _detected;        // language DeepL detected in the shown translation
+    string?                   _detected;        // language detected in the shown translation
     bool                      _failed;          // last translation could not reach DeepL
     bool                      _autoSwitching;   // the app itself is changing the target language
+    bool                      _restoring;
     bool                      _stopped;
     bool                      _pastePending;
     int                       _pasteVersion;
@@ -47,13 +46,10 @@ public partial class MainWindow : Window
 
     // Separate settings and transports let window tests exercise the real event handlers
     // without reading the user's login or contacting either translation service.
-    internal MainWindow(Config config, ResilientHttp? http = null, ClaudeSession? claudeSession = null,
-        IChatGptClient? chatGpt = null, IChatGptClient? gemini = null)
+    internal MainWindow(Config config, ResilientHttp? http = null, IGeminiClient? gemini = null)
     {
         _cfg = config;
         _http = http;
-        _claudeSession = claudeSession ?? new();
-        _chatGpt = chatGpt ?? new ChatGptServer();
         _geminiClient = gemini ?? new GeminiServer();
         InitializeComponent();
 
@@ -65,10 +61,6 @@ public partial class MainWindow : Window
         _refresh.Tick += async (_, _) =>
         {
             if (_stopped) return;
-            // Replaces a waiting Claude process once it is too old, so the next translation
-            // still finds one ready instead of starting the tool then.
-            if (_claude && _cfg.ClaudeConnected) _claudeSession.WarmUp(_cfg.ClaudeModel);
-            if (_chatgpt && _cfg.ChatGptConnected) _chatGpt.WarmUp();
             if (_gemini && _cfg.GeminiConnected) _geminiClient.WarmUp();
             await RefreshTokenAsync();
         };
@@ -107,26 +99,26 @@ public partial class MainWindow : Window
             k => DeepLApi.TgtLangs[k] == _cfg.TgtLang, "Deutsch");
 
         if      (_cfg.Engine == "gemini")  GeminiRb.IsChecked  = true;
-        else if (_cfg.Engine == "chatgpt") ChatGptRb.IsChecked = true;
-        else if (_cfg.Engine == "claude")  ClaudeRb.IsChecked  = true;
         else if (_cfg.Engine == "nextgen") NextgenRb.IsChecked = true;
         else                               ClassicRb.IsChecked = true;
 
-        // Restore geometry
-        if (!string.IsNullOrEmpty(_cfg.Geometry))
+        // Restore geometry, clamped to the current virtual desktop so a disconnected monitor
+        // never leaves the window off-screen.
+        var virtualBounds = new Rect(
+            SystemParameters.VirtualScreenLeft, SystemParameters.VirtualScreenTop,
+            SystemParameters.VirtualScreenWidth, SystemParameters.VirtualScreenHeight);
+        if (ParseGeometry(_cfg.Geometry, virtualBounds, MinWidth, MinHeight) is { } rect)
         {
-            var p = _cfg.Geometry.Split(',');
-            if (p.Length == 4 &&
-                double.TryParse(p[0], out var l) && double.TryParse(p[1], out var t) &&
-                double.TryParse(p[2], out var w) && double.TryParse(p[3], out var h))
-            { Left = l; Top = t; Width = w; Height = h; }
+            Left   = rect.Left;
+            Top    = rect.Top;
+            Width  = rect.Width;
+            Height = rect.Height;
         }
 
         // Reflect current startup registry state
-        MenuItemStartup.IsChecked = StartupHelper.IsEnabled();
+        MenuItemStartup.IsChecked        = StartupHelper.IsEnabled();
         MenuItemStartInTray.IsChecked    = _cfg.StartInTray;
         MenuItemMinimizeToTray.IsChecked = _cfg.MinimizeToTray;
-        ShowClaudeModel();
 
         Loaded          += OnLoaded;
         Closing         += OnClosing;
@@ -139,6 +131,30 @@ public partial class MainWindow : Window
         Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
         SizeChanged     += (_, _) => RememberGeometry();
         LocationChanged += (_, _) => RememberGeometry();
+    }
+
+    internal static Rect? ParseGeometry(string? geometry, Rect virtualScreen, double minWidth, double minHeight)
+    {
+        if (string.IsNullOrEmpty(geometry)) return null;
+        var p = geometry.Split(',');
+        if (p.Length != 4
+            || !double.TryParse(p[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var l)
+            || !double.TryParse(p[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var t)
+            || !double.TryParse(p[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var w)
+            || !double.TryParse(p[3], NumberStyles.Float, CultureInfo.InvariantCulture, out var h))
+            return null;
+        if (!double.IsFinite(l) || !double.IsFinite(t) || !double.IsFinite(w) || !double.IsFinite(h)) return null;
+        w = Math.Max(w, minWidth);
+        h = Math.Max(h, minHeight);
+        if (virtualScreen.Width > 0 && virtualScreen.Height > 0)
+        {
+            w = Math.Min(w, virtualScreen.Width);
+            h = Math.Min(h, virtualScreen.Height);
+            // Keep at least the top-left title bar area visible inside the virtual screen.
+            l = Math.Clamp(l, virtualScreen.Left, Math.Max(virtualScreen.Left, virtualScreen.Right - w));
+            t = Math.Clamp(t, virtualScreen.Top, Math.Max(virtualScreen.Top, virtualScreen.Bottom - h));
+        }
+        return new Rect(l, t, w, h);
     }
 
     // ──────────────────────────────────── Startup ────────────────────────────────────
@@ -172,10 +188,6 @@ public partial class MainWindow : Window
         try
         {
             await RefreshTokenAsync();
-            // With Claude picked and connected, check the Claude Code sign-in once, so the badge
-            // shows the plan and a missing sign-in is reported before the first translation.
-            if (!_stopped && _claude && _cfg.ClaudeConnected) await CheckClaudeAsync(quiet: true);
-            if (!_stopped && _chatgpt && _cfg.ChatGptConnected) await CheckChatGptAsync(quiet: true);
             if (!_stopped && _gemini && _cfg.GeminiConnected) await CheckGeminiAsync(quiet: true);
         }
         catch (Exception ex)
@@ -189,6 +201,7 @@ public partial class MainWindow : Window
     // Minimizing hides the window to the tray when that option is on, so it leaves the taskbar.
     void OnStateChanged(object? s, EventArgs e)
     {
+        if (_restoring) return;
         if (WindowState == WindowState.Minimized && _cfg.MinimizeToTray)
         {
             SaveSettings();
@@ -208,132 +221,6 @@ public partial class MainWindow : Window
         _cfg.Save();
     }
 
-    /// <summary>
-    /// Asks Claude Code whether it is signed in and shows the result in the badge and, unless
-    /// <paramref name="quiet"/>, in the status line. Returns true when it is signed in.
-    /// </summary>
-    async Task<bool> CheckClaudeAsync(bool quiet)
-    {
-        if (!quiet) SetStatus(Loc.StatusClaudeChecking);
-        try
-        {
-            var auth = await ClaudeCli.CheckAuthAsync();
-            if (!auth.LoggedIn)
-            {
-                _claudeBadge = "";
-                UpdateBadge();
-                SetStatus(Loc.StatusClaudeNotSignedIn);
-                return false;
-            }
-            _claudeBadge = auth.Plan != null ? $"Claude {auth.Plan} ✓" : "Claude ✓";
-            UpdateBadge();
-            if (!quiet) SetStatus(Loc.StatusClaudeConnected(auth.Plan));
-            return true;
-        }
-        catch (ClaudeNotFoundException)
-        {
-            _claudeBadge = "";
-            UpdateBadge();
-            SetStatus(Loc.StatusClaudeNotFound);
-            return false;
-        }
-        catch (Exception ex)
-        {
-            SetStatus(Loc.StatusError + ex.Message);
-            return false;
-        }
-    }
-
-    async void ClaudeConnect_Click(object s, RoutedEventArgs e)
-    {
-        if (!await CheckClaudeAsync(quiet: false)) return;
-        _cfg.ClaudeConnected = true;
-        _cfg.Save();
-        if (_claude) _claudeSession.WarmUp(_cfg.ClaudeModel);
-        UpdateBadge();
-        // Translate what is in the box now that Claude can be reached.
-        _lastSrc = "";
-        _debounce.Stop();
-        _debounce.Start();
-    }
-
-    // Haiku answers a sentence in about a second, Sonnet in two to three. Both entries act like one
-    // choice: clicking either one picks it and clears the other.
-    void ClaudeModel_Click(object s, RoutedEventArgs e)
-    {
-        _cfg.ClaudeModel = ReferenceEquals(s, MenuItemClaudeCareful) ? "sonnet" : "haiku";
-        _cfg.Save();
-        ShowClaudeModel();
-        // The waiting process was started for the old model, so start one for the new model.
-        if (_claude && _cfg.ClaudeConnected) _claudeSession.WarmUp(_cfg.ClaudeModel);
-    }
-
-    void ShowClaudeModel()
-    {
-        var careful = string.Equals(_cfg.ClaudeModel, "sonnet", StringComparison.OrdinalIgnoreCase);
-        MenuItemClaudeCareful.IsChecked = careful;
-        MenuItemClaudeFast.IsChecked    = !careful;
-    }
-
-    void ClaudeDisconnect_Click(object s, RoutedEventArgs e)
-    {
-        _cfg.ClaudeConnected = false;
-        _cfg.Save();
-        // Stop a Claude request that is still running and end the waiting process, so nothing
-        // more reaches Claude and no Claude Code process stays in memory.
-        if (_claude) CancelRunningTranslation();
-        _claudeSession.DropSpare();
-        UpdateBadge();
-        SetStatus(Loc.StatusClaudeDisconnectedNow);
-    }
-
-    async Task<bool> CheckChatGptAsync(bool quiet, int? connectionVersion = null)
-    {
-        if (!quiet) SetStatus(Loc.StatusChatGptChecking);
-        try
-        {
-            var loggedIn = await _chatGpt.CheckAuthAsync(_lifetime.Token);
-            if (_stopped || connectionVersion.HasValue && connectionVersion != _chatGptConnectionVersion) return false;
-            _chatGptBadge = loggedIn ? "ChatGPT ✓" : "";
-            UpdateBadge();
-            if ((!quiet || _chatgpt) && (!quiet || _cfg.ChatGptConnected))
-                SetStatus(loggedIn ? Loc.StatusChatGptConnected : Loc.StatusChatGptNotSignedIn);
-            return loggedIn;
-        }
-        catch (OperationCanceledException) when (_stopped) { return false; }
-        catch (Exception ex)
-        {
-            if (_stopped || connectionVersion.HasValue && connectionVersion != _chatGptConnectionVersion) return false;
-            _chatGptBadge = "";
-            UpdateBadge();
-            if (!_stopped && (!quiet || _chatgpt))
-                SetStatus(ex is ChatGptNotFoundException ? Loc.StatusChatGptNotFound : Loc.StatusError + ex.Message);
-            return false;
-        }
-    }
-
-    async void ChatGptConnect_Click(object s, RoutedEventArgs e)
-    {
-        var version = ++_chatGptConnectionVersion;
-        if (!await CheckChatGptAsync(quiet: false, connectionVersion: version) || _stopped || version != _chatGptConnectionVersion) return;
-        _cfg.ChatGptConnected = true;
-        _cfg.Save();
-        UpdateBadge();
-        if (_chatgpt) { _chatGpt.WarmUp(); InvalidateTranslation(); _debounce.Stop(); _debounce.Start(); }
-    }
-
-    void ChatGptDisconnect_Click(object s, RoutedEventArgs e)
-    {
-        _chatGptConnectionVersion++;
-        _cfg.ChatGptConnected = false;
-        _cfg.Save();
-        if (_chatgpt) { InvalidateTranslation(); _debounce.Stop(); }
-        _chatGpt.Stop();
-        UpdateBadge();
-        SetStatus(Loc.StatusChatGptDisconnectedNow);
-    }
-
-    // Gemini works like ChatGPT: a sign-in check, a kept-ready backend and its own connected choice.
     async Task<bool> CheckGeminiAsync(bool quiet, int? connectionVersion = null)
     {
         if (!quiet) SetStatus(Loc.StatusGeminiChecking);
@@ -479,27 +366,11 @@ public partial class MainWindow : Window
         var tgtLang = DeepLApi.TgtLangs[(string)TgtCombo.SelectedItem!];
 
         // The engine is fixed for this whole translation, even if the toggle changes meanwhile.
-        var claude = _claude;
-        var chatgpt = _chatgpt;
-        var gemini  = _gemini;
-        var nextGen = _nextGen;
-        var tone   = gemini ? _cfg.GeminiTone : chatgpt ? _cfg.ChatGptTone : _cfg.ClaudeTone;
-        var engineName = gemini ? "Gemini" : chatgpt ? "ChatGPT" : claude ? "Claude" : "DeepL";
+        var gemini     = _gemini;
+        var nextGen    = _nextGen;
+        var tone       = _cfg.GeminiTone;
+        var engineName = gemini ? "Gemini" : "DeepL";
 
-        // While Claude is disconnected, nothing is sent to it. Clearing _lastSrc translates the
-        // text as soon as Claude is connected again.
-        if (claude && !_cfg.ClaudeConnected)
-        {
-            _lastSrc = "";
-            SetStatus(Loc.StatusClaudeDisconnected);
-            return;
-        }
-        if (chatgpt && !_cfg.ChatGptConnected)
-        {
-            _lastSrc = "";
-            SetStatus(Loc.StatusChatGptDisconnected);
-            return;
-        }
         if (gemini && !_cfg.GeminiConnected)
         {
             _lastSrc = "";
@@ -515,13 +386,8 @@ public partial class MainWindow : Window
             catch (UnusableReplyException) when (!ct.IsCancellationRequested) { return await RunOnce(tgt); }
         }
 
-        // Claude's answer is shown when it is complete, like DeepL's, instead of word by word.
         Task<(string Text, string? DetectedLang)> RunOnce(string tgt) => gemini
             ? _geminiClient.TranslateAsync(src, tgt, srcLang, _cfg.GeminiModel, tone, ct)
-            : chatgpt
-            ? _chatGpt.TranslateAsync(src, tgt, srcLang, _cfg.ChatGptModel, tone, ct)
-            : claude
-            ? _claudeSession.TranslateAsync(src, tgt, srcLang, _cfg.ClaudeModel, tone: tone, ct: ct)
             : DeepLApi.TranslateAsync(src, tgt, srcLang, _token, nextGen, ct, http: _http);
 
         SetStatus(Loc.StatusTranslating);
@@ -565,11 +431,11 @@ public partial class MainWindow : Window
                 _cfg.SrcLang = sw.Src;
                 _cfg.Save();
                 srcLang = sw.Src;
-                // Claude and ChatGPT were told the fallback target in the same request (see
-                // ClaudeCli.FallbackTarget), so their answer is normally in the new target language
-                // already. DeepL always needs a second request, and so does a model answer that
-                // still looks like the source, because the model only polished the text.
-                if (!claude && !chatgpt && !gemini || ClaudeCli.LooksUntranslated(src, result.Text))
+                // Gemini was told the fallback target in the same request (see
+                // TranslationPrompt.FallbackTarget), so its answer is normally in the new target
+                // language already. DeepL always needs a second request, and so does a Gemini answer
+                // that still looks like the source, because the model only polished the text.
+                if (!gemini || TranslationPrompt.LooksUntranslated(src, result.Text))
                 {
                     result = await Run(sw.Tgt);
                     ct.ThrowIfCancellationRequested();
@@ -584,41 +450,12 @@ public partial class MainWindow : Window
             SetStatus(Loc.StatusTranslated(result.Detected, engineName, started.Elapsed));
         }
         catch (OperationCanceledException) { }
-        catch (ChatGptNotFoundException)
-        {
-            if (ct.IsCancellationRequested) return;
-            _failed = false;
-            _lastSrc = "";
-            SetStatus(Loc.StatusChatGptNotFound);
-        }
         catch (GeminiNotFoundException)
         {
             if (ct.IsCancellationRequested) return;
             _failed = false;
             _lastSrc = "";
             SetStatus(Loc.StatusGeminiNotFound);
-        }
-        catch (ClaudeLimitReachedException ex)
-        {
-            if (ct.IsCancellationRequested) return;
-            // No automatic retry, because every attempt counts against the limit.
-            _failed  = false;
-            _lastSrc = "";
-            SetStatus(Loc.StatusClaudeLimit(ex.Message));
-        }
-        catch (ClaudeBusyException)
-        {
-            if (ct.IsCancellationRequested) return;
-            _failed  = false;
-            _lastSrc = "";
-            SetStatus(Loc.StatusClaudeBusy);
-        }
-        catch (ClaudeNotFoundException)
-        {
-            if (ct.IsCancellationRequested) return;
-            _failed  = false;
-            _lastSrc = "";
-            SetStatus(Loc.StatusClaudeNotFound);
         }
         catch (OfflineException)
         {
@@ -659,6 +496,7 @@ public partial class MainWindow : Window
         if (_stopped) return;
         _stopped = true;
         _lifetime.Cancel();
+        _loginCts?.Cancel();
         _debounce.Stop();
         _refresh.Stop();
         _retry.Stop();
@@ -667,15 +505,13 @@ public partial class MainWindow : Window
         Microsoft.Win32.SystemEvents.SessionSwitch -= OnSessionSwitch;
         Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         CancelRunningTranslation();
-        _claudeSession.Dispose();
-        _chatGpt.Stop();
         _geminiClient.Stop();
     }
 
     /// <summary>
-    /// Stops the translation that is still running, if any. Its text is outdated, and a Claude
-    /// run would otherwise go on and use up quota. Clearing _lastSrc makes sure the text is
-    /// translated again even if it is changed back to what was being translated.
+    /// Stops the translation that is still running, if any. Its text is outdated, and a running
+    /// request would otherwise keep going. Clearing _lastSrc makes sure the text is translated
+    /// again even if it is changed back to what was being translated.
     /// </summary>
     public void CancelRunningTranslation()
     {
@@ -725,7 +561,7 @@ public partial class MainWindow : Window
         // it would never be stopped when the text gets too short to translate.
         InvalidateTranslation(optionsChanged: false);
         _debounce.Stop();
-        if (_loadingClipboard) return; // Ctrl+C+C starts the request after setting the caret.
+        if (_loadingClipboard) return; // Ctrl+C+C and Swap start the request themselves.
         // A paste or another large insertion is finished text, so it is translated at once instead
         // of after the typing pause. Text over the limit also goes this way, so TranslateAsync can
         // say why nothing is translated.
@@ -761,20 +597,14 @@ public partial class MainWindow : Window
         _debounce.Start();
     }
 
-    /// <summary>True while one of the subscription model engines is picked: Claude, ChatGPT or Gemini.</summary>
-    bool UsesModel => _claude || _chatgpt || _gemini;
-
     void Tone_Changed(object s, RoutedEventArgs e)
     {
         if (_changingTone) return;
-        var tone = ToneFormalRb.IsChecked   == true ? ClaudeCli.ToneFormal
-                        : ToneInformalRb.IsChecked == true ? ClaudeCli.ToneInformal
-                        :                                    ClaudeCli.ToneNatural;
-        if (_gemini) _cfg.GeminiTone = tone;
-        else if (_chatgpt) _cfg.ChatGptTone = tone;
-        else _cfg.ClaudeTone = tone;
+        _cfg.GeminiTone = ToneFormalRb.IsChecked   == true ? TranslationPrompt.ToneFormal
+                        : ToneInformalRb.IsChecked == true ? TranslationPrompt.ToneInformal
+                        :                                    TranslationPrompt.ToneNatural;
         _cfg.Save();
-        if (!UsesModel) return;
+        if (!_gemini) return;
         InvalidateTranslation();
         _debounce.Stop();
         _debounce.Start();
@@ -784,61 +614,62 @@ public partial class MainWindow : Window
     {
         InvalidateTranslation();
         _nextGen       = NextgenRb.IsChecked == true;
-        _claude        = ClaudeRb.IsChecked  == true;
-        _chatgpt       = ChatGptRb.IsChecked == true;
         _gemini        = GeminiRb.IsChecked  == true;
-        _cfg.Engine    = _gemini ? "gemini" : _chatgpt ? "chatgpt" : _claude ? "claude" : _nextGen ? "nextgen" : "classic";
+        _cfg.Engine    = _gemini ? "gemini" : _nextGen ? "nextgen" : "classic";
         _cfg.Save();
-        // Every subscription-model request counts against its usage limit, so wait for a slightly
-        // longer pause in typing before sending. A paste is sent at once, see SrcBox_Changed.
-        _debounce.Interval = TimeSpan.FromMilliseconds(UsesModel ? 1000 : 800);
+        // Every Gemini request counts against its usage limit, so wait for a slightly longer pause
+        // in typing before sending. A paste is sent at once, see SrcBox_Changed.
+        _debounce.Interval = TimeSpan.FromMilliseconds(_gemini ? 1000 : 800);
         UpdateBadge();
-        // Each subscription engine remembers its own tone. DeepL hides the tone switch.
-        TonePanel.Visibility = UsesModel ? Visibility.Visible : Visibility.Collapsed;
+        // Gemini remembers its tone; DeepL hides the tone switch.
+        TonePanel.Visibility = _gemini ? Visibility.Visible : Visibility.Collapsed;
         _changingTone = true;
         try
         {
-            var tone = ClaudeCli.NormalizeTone(_gemini ? _cfg.GeminiTone : _chatgpt ? _cfg.ChatGptTone : _cfg.ClaudeTone);
-            ToneFormalRb.IsChecked = tone == ClaudeCli.ToneFormal;
-            ToneInformalRb.IsChecked = tone == ClaudeCli.ToneInformal;
-            ToneNaturalRb.IsChecked = tone == ClaudeCli.ToneNatural;
+            var tone = TranslationPrompt.NormalizeTone(_cfg.GeminiTone);
+            ToneFormalRb.IsChecked = tone == TranslationPrompt.ToneFormal;
+            ToneInformalRb.IsChecked = tone == TranslationPrompt.ToneInformal;
+            ToneNaturalRb.IsChecked = tone == TranslationPrompt.ToneNatural;
         }
         finally { _changingTone = false; }
         if (IsLoaded)
             SetStatus(_gemini ? (_cfg.GeminiConnected ? Loc.StatusReady : Loc.StatusGeminiDisconnected)
-                              : _chatgpt ? (_cfg.ChatGptConnected ? Loc.StatusReady : Loc.StatusChatGptDisconnected)
-                              : _claude ? (_cfg.ClaudeConnected ? Loc.StatusReady : Loc.StatusClaudeDisconnected)
                               : (_token != null ? Loc.StatusReady : Loc.StatusNotAuth));
-        // Start Claude Code ahead of time, so the first translation does not wait for it. With
-        // DeepL picked, or Claude disconnected, no Claude process is kept around.
-        if (_claude && _cfg.ClaudeConnected) _claudeSession.WarmUp(_cfg.ClaudeModel);
-        else                                 _claudeSession.DropSpare();
-        if (_chatgpt && _cfg.ChatGptConnected) _chatGpt.WarmUp();
-        else _chatGpt.Stop();
         if (_gemini && _cfg.GeminiConnected) _geminiClient.WarmUp();
         else _geminiClient.Stop();
-        // The first switch to Claude after start checks the sign-in, so the badge shows the plan.
-        if (IsLoaded && _claude && _cfg.ClaudeConnected && _claudeBadge.Length == 0)
-            _ = CheckClaudeAsync(quiet: true);
-        if (IsLoaded && _chatgpt && _cfg.ChatGptConnected && _chatGptBadge.Length == 0)
-            _ = CheckChatGptAsync(quiet: true);
         if (IsLoaded && _gemini && _cfg.GeminiConnected && _geminiBadge.Length == 0)
             _ = CheckGeminiAsync(quiet: true);
         _debounce.Stop();
         _debounce.Start();
     }
 
-    void Swap_Click(object s, RoutedEventArgs e)
+    internal void Swap_Click(object s, RoutedEventArgs e)
     {
         if (SrcCombo.SelectedItem is not string srcName || TgtCombo.SelectedItem is not string tgtName) return;
         var (newSrc, newTgt) = DeepLApi.Swap(DeepLApi.SrcLangs[srcName], DeepLApi.TgtLangs[tgtName], _detected);
 
-        SrcCombo.SelectedItem = DeepLApi.SrcLangs.First(kv => kv.Value == newSrc).Key;
-        TgtCombo.SelectedItem = DeepLApi.TgtLangs.First(kv => kv.Value == newTgt).Key;
+        InvalidateTranslation();
+        _autoSwitching = true;
+        try
+        {
+            SrcCombo.SelectedItem = DeepLApi.SrcLangs.First(kv => kv.Value == newSrc).Key;
+            TgtCombo.SelectedItem = DeepLApi.TgtLangs.First(kv => kv.Value == newTgt).Key;
+        }
+        finally { _autoSwitching = false; }
+        _cfg.SrcLang = newSrc;
+        _cfg.TgtLang = newTgt;
+        _cfg.Save();
 
-        (SrcBox.Text, TgtBox.Text) = (TgtBox.Text, SrcBox.Text);
         _detected = null;
         _lastSrc  = "";
+        if (TgtBox.Text.Length > 0)
+        {
+            _loadingClipboard = true;
+            try { (SrcBox.Text, TgtBox.Text) = (TgtBox.Text, SrcBox.Text); }
+            finally { _loadingClipboard = false; }
+        }
+        _debounce.Stop();
+        if (SrcBox.Text.Trim().Length > 0) _debounce.Start();
     }
 
     void Clear_Click(object s, RoutedEventArgs e)
@@ -865,13 +696,8 @@ public partial class MainWindow : Window
         MenuItemLogin.Visibility  = loggedIn ? Visibility.Collapsed : Visibility.Visible;
         MenuItemSwitch.Visibility = loggedIn ? Visibility.Visible   : Visibility.Collapsed;
         MenuItemLogout.Visibility = loggedIn ? Visibility.Visible   : Visibility.Collapsed;
-        var claudeOn = _cfg.ClaudeConnected;
-        MenuItemClaudeConnect.Visibility    = claudeOn ? Visibility.Collapsed : Visibility.Visible;
-        MenuItemClaudeDisconnect.Visibility = claudeOn ? Visibility.Visible   : Visibility.Collapsed;
-        MenuItemChatGptConnect.Visibility = _cfg.ChatGptConnected ? Visibility.Collapsed : Visibility.Visible;
-        MenuItemChatGptDisconnect.Visibility = _cfg.ChatGptConnected ? Visibility.Visible : Visibility.Collapsed;
-        MenuItemGeminiConnect.Visibility = _cfg.GeminiConnected ? Visibility.Collapsed : Visibility.Visible;
-        MenuItemGeminiDisconnect.Visibility = _cfg.GeminiConnected ? Visibility.Visible : Visibility.Collapsed;
+        MenuItemGeminiConnect.Visibility    = _cfg.GeminiConnected ? Visibility.Collapsed : Visibility.Visible;
+        MenuItemGeminiDisconnect.Visibility = _cfg.GeminiConnected ? Visibility.Visible   : Visibility.Collapsed;
 
         var cm = SettingsBtn.ContextMenu;
         cm.PlacementTarget = SettingsBtn;
@@ -905,14 +731,104 @@ public partial class MainWindow : Window
     void About_Click(object s, RoutedEventArgs e)
     {
         var ver = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.0";
-        System.Windows.MessageBox.Show(
-            $"{Loc.AppTitle}\nVersion {ver}\n\n{Loc.AboutBlurb}\n\n{Loc.AboutAuthor}: Naxterra\nhttps://github.com/Naxterra/Nax-Translate",
-            Loc.MenuAbout,
-            MessageBoxButton.OK,
-            MessageBoxImage.None);
+        const string repoUrl = "https://github.com/Naxterra/Nax-Translate";
+
+        var dlg = new Window
+        {
+            Title                 = Loc.MenuAbout,
+            Owner                 = this,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode            = ResizeMode.NoResize,
+            ShowInTaskbar         = false,
+            SizeToContent         = SizeToContent.WidthAndHeight,
+            MinWidth              = 360,
+            Background            = (System.Windows.Media.Brush)FindResource("BgWindow"),
+            Foreground            = (System.Windows.Media.Brush)FindResource("FgMain"),
+            FontFamily            = FontFamily,
+            FontSize              = 13,
+        };
+        dlg.SourceInitialized += (_, _) => TitleBar.Apply(dlg);
+
+        var root = new StackPanel { Margin = new Thickness(24, 20, 24, 20) };
+
+        var header = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 14) };
+        header.Children.Add(new System.Windows.Controls.Image
+        {
+            Source = new System.Windows.Media.Imaging.BitmapImage(new Uri("pack://application:,,,/logo.png")),
+            Width  = 32,
+            Height = 32,
+            Margin = new Thickness(0, 0, 12, 0),
+        });
+        var titleBlock = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        titleBlock.Children.Add(new TextBlock { Text = Loc.AppTitle, FontSize = 16, FontWeight = FontWeights.SemiBold });
+        titleBlock.Children.Add(new TextBlock { Text = $"Version {ver}", FontSize = 12, Foreground = (System.Windows.Media.Brush)FindResource("FgMuted") });
+        header.Children.Add(titleBlock);
+        root.Children.Add(header);
+
+        root.Children.Add(new TextBlock
+        {
+            Text         = Loc.AboutBlurb,
+            TextWrapping = TextWrapping.Wrap,
+            MaxWidth     = 340,
+            Foreground   = (System.Windows.Media.Brush)FindResource("FgSecondary"),
+            Margin       = new Thickness(0, 0, 0, 14),
+        });
+
+        root.Children.Add(new TextBlock
+        {
+            Text       = $"{Loc.AboutAuthor}: Naxterra",
+            Foreground = (System.Windows.Media.Brush)FindResource("FgSecondary"),
+            Margin     = new Thickness(0, 0, 0, 4),
+        });
+
+        var link = new System.Windows.Documents.Hyperlink(new System.Windows.Documents.Run(repoUrl))
+        {
+            NavigateUri    = new Uri(repoUrl),
+            Foreground     = (System.Windows.Media.Brush)FindResource("Accent"),
+            TextDecorations = null,
+        };
+        link.RequestNavigate += (_, nav) =>
+        {
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(nav.Uri.AbsoluteUri) { UseShellExecute = true }); }
+            catch (Exception) { }
+            nav.Handled = true;
+        };
+        root.Children.Add(new TextBlock(link) { Margin = new Thickness(0, 0, 0, 20) });
+
+        var ok = new System.Windows.Controls.Button
+        {
+            Content             = "OK",
+            MinWidth            = 84,
+            HorizontalAlignment = System.Windows.HorizontalAlignment.Right,
+            IsDefault           = true,
+            IsCancel            = true,
+        };
+        ok.Click += (_, _) => dlg.Close();
+        root.Children.Add(ok);
+
+        dlg.Content = root;
+        dlg.ShowDialog();
     }
 
     async Task DoLoginAsync()
+    {
+        // Cancel any previous in-flight login and wait for it to unwind so two browser logins
+        // never fight over the scheme handler or OAuth callback state.
+        var previous = _loginTask;
+        _loginCts?.Cancel();
+        using var loginCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        _loginCts = loginCts;
+        if (previous != null)
+        {
+            try { await previous; } catch (Exception) { }
+            if (!ReferenceEquals(_loginCts, loginCts) || _stopped) return;
+        }
+        var run = RunLoginCoreAsync(loginCts);
+        _loginTask = run;
+        await run;
+    }
+
+    async Task RunLoginCoreAsync(CancellationTokenSource loginCts)
     {
         SetStatus(Loc.StatusBrowser);
 
@@ -935,17 +851,23 @@ public partial class MainWindow : Window
         (string Access, string? Refresh, string? Identity)? result;
         try
         {
-            result = await AuthManager.LoginAsync();
+            result = await AuthManager.LoginAsync(loginCts.Token);
         }
         catch (Exception)
         {
-            SetStatus(Loc.StatusOffline);
+            if (ReferenceEquals(_loginCts, loginCts) && !_stopped) SetStatus(Loc.StatusOffline);
             return;
         }
         finally
         {
             clipWatch.Stop();
+            if (ReferenceEquals(_loginCts, loginCts))
+            {
+                _loginCts  = null;
+                _loginTask = null;
+            }
         }
+        if (loginCts.IsCancellationRequested || _stopped) return;
         if (!result.HasValue)
         {
             SetStatus(Loc.StatusCancelled);
@@ -970,13 +892,21 @@ public partial class MainWindow : Window
 
     internal void ShowForUser()
     {
-        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
-        if (!IsVisible) Show();
+        _restoring = true;
+        try
+        {
+            // Restore the Win32 window state before and after Show() so WM_SIZE(SIZE_MINIMIZED)
+            // never re-hides a tray-minimized window via OnStateChanged.
+            var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero && IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+            if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+            if (!IsVisible) Show();
 
-        // A tray-hidden window can still be minimized at the Win32 level after WPF shows it.
-        // Restore the actual window before asking Windows to give it focus.
-        var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
-        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+            hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero && IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+            if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        }
+        finally { _restoring = false; }
 
         if (Activate() || Topmost) return;
 
@@ -1049,18 +979,12 @@ public partial class MainWindow : Window
         MenuItemLogin.Header    = Loc.MenuLogin;
         MenuItemSwitch.Header   = Loc.MenuSwitch;
         MenuItemLogout.Header   = Loc.MenuLogout;
-        MenuItemClaudeConnect.Header    = Loc.MenuClaudeConnect;
-        MenuItemClaudeDisconnect.Header = Loc.MenuClaudeDisconnect;
-        MenuItemClaudeFast.Header       = Loc.MenuClaudeFast;
-        MenuItemClaudeCareful.Header    = Loc.MenuClaudeCareful;
-        MenuItemChatGptConnect.Header = Loc.MenuChatGptConnect;
-        MenuItemChatGptDisconnect.Header = Loc.MenuChatGptDisconnect;
-        MenuItemGeminiConnect.Header = Loc.MenuGeminiConnect;
+        MenuItemGeminiConnect.Header    = Loc.MenuGeminiConnect;
         MenuItemGeminiDisconnect.Header = Loc.MenuGeminiDisconnect;
-        MenuItemStartup.Header  = Loc.MenuStartup;
-        MenuItemStartInTray.Header    = Loc.MenuStartInTray;
-        MenuItemMinimizeToTray.Header = Loc.MenuMinimizeToTray;
-        MenuItemAbout.Header    = Loc.MenuAbout;
+        MenuItemStartup.Header          = Loc.MenuStartup;
+        MenuItemStartInTray.Header      = Loc.MenuStartInTray;
+        MenuItemMinimizeToTray.Header   = Loc.MenuMinimizeToTray;
+        MenuItemAbout.Header            = Loc.MenuAbout;
         ToneNaturalRb.Content   = Loc.ToneNatural;
         ToneFormalRb.Content    = Loc.ToneFormal;
         ToneInformalRb.Content  = Loc.ToneInformal;
@@ -1072,11 +996,8 @@ public partial class MainWindow : Window
 
     // ──────────────────────────── Helpers ────────────────────────────────────────────
 
-    // The badge shows the login of the picked engine: "Pro ✓" for DeepL, and "Claude Max ✓" or
-    // similar for a connected Claude.
+    // The badge shows the login of the picked engine: "Pro ✓" for DeepL, and "Gemini ✓" for Gemini.
     string _deeplBadge  = "";
-    string _claudeBadge = "";
-    string _chatGptBadge = "";
     string _geminiBadge = "";
 
     void SetBadge(string text)
@@ -1087,9 +1008,7 @@ public partial class MainWindow : Window
 
     void UpdateBadge()
     {
-        var text = _gemini ? (_cfg.GeminiConnected ? _geminiBadge : "")
-                 : _chatgpt ? (_cfg.ChatGptConnected ? _chatGptBadge : "")
-                 : _claude ? (_cfg.ClaudeConnected ? _claudeBadge : "") : _deeplBadge;
+        var text = _gemini ? (_cfg.GeminiConnected ? _geminiBadge : "") : _deeplBadge;
         Badge.Text           = text;
         BadgePill.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -1106,11 +1025,11 @@ public partial class MainWindow : Window
         if (hwnd != IntPtr.Zero) InvalidateRect(hwnd, IntPtr.Zero, true);
     }
 
-    // Messages about the DeepL login. While the Claude engine is picked they would only confuse,
-    // because Claude needs no DeepL login.
+    // Messages about the DeepL login. While Gemini is picked they would only confuse,
+    // because Gemini needs no DeepL login.
     void SetAuthStatus(string text)
     {
-        if (UsesModel) { if (StatusText.Text == Loc.StatusChecking) SetStatus(Loc.StatusReady); return; }
+        if (_gemini) { if (StatusText.Text == Loc.StatusChecking) SetStatus(Loc.StatusReady); return; }
         SetStatus(text);
     }
 
@@ -1120,7 +1039,7 @@ public partial class MainWindow : Window
     {
         // Left/Top are -32000 while minimized because the WPF WindowState update lags.
         if (WindowState != WindowState.Normal || Left < -10000 || Top < -10000) return;
-        _cfg.Geometry = $"{Left:F0},{Top:F0},{Width:F0},{Height:F0}";
+        _cfg.Geometry = string.Format(CultureInfo.InvariantCulture, "{0:F0},{1:F0},{2:F0},{3:F0}", Left, Top, Width, Height);
     }
 
     public void SaveSettings() => _cfg.Save();

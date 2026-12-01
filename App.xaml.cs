@@ -39,6 +39,7 @@ public partial class App : Application
         args.Any(a => string.Equals(a, name, StringComparison.OrdinalIgnoreCase));
 
     static Mutex?              _mutex;
+    MainWindow?                _mainWindow;
     internal Forms.NotifyIcon? TrayIcon;
     internal HotkeyManager?   Hotkey;
 
@@ -61,8 +62,8 @@ public partial class App : Application
         }
 
         // The uninstaller runs the app once with this switch, so that nothing the app wrote outlives
-        // it: the "Start with Windows" entry, a login's deepl:// handler, the ChatGPT and Gemini working
-        // folders and the app's Antigravity data folder. The uninstaller has closed the app before.
+        // it: the "Start with Windows" entry, a login's deepl:// handler, the Gemini working
+        // folders and the app's agy data folder. The uninstaller has closed the app before.
         if (e.Args.Length > 0 && e.Args[0] == "--uninstall-cleanup")
         {
             AuthManager.RestoreLeftoverSchemeHandler();
@@ -86,9 +87,9 @@ public partial class App : Application
         // replacing dead connections whenever Windows reports a network change.
         AuthManager.RestoreLeftoverSchemeHandler();
         Net.WatchNetworkChanges();
-        // Working folders that a crashed or killed earlier run of the ChatGPT engine left behind.
+        // Working folders that a crashed or killed earlier run of the Gemini engine left behind.
         TempWork.RemoveLeftovers();
-        // Gemini sessions that a crashed or killed earlier run left in the app's Antigravity folder.
+        // Gemini sessions that a crashed or killed earlier run left in the app's agy folder.
         GeminiConnection.WipeData();
 
         // A "Start with Windows" entry from before the rename points at the old program file, and
@@ -122,11 +123,13 @@ public partial class App : Application
 
         // Global Ctrl+C+C hotkey
         Hotkey = new HotkeyManager();
-        Hotkey.CtrlCCPressed += () => ((MainWindow?)MainWindow)?.OnCtrlCC();
+        Hotkey.CtrlCCPressed += () => _mainWindow?.OnCtrlCC();
 
         // The app starts in the tray unless that option is off or it was started with --show,
         // which the installer uses so that "Launch" after setup opens the window.
         var win = new MainWindow();
+        _mainWindow = win;
+        MainWindow  = win;
         var hidden = ShouldStartHidden(win.StartsInTray, e.Args);
         if (hidden) win.StartHidden();
         else        win.Show();
@@ -174,14 +177,14 @@ public partial class App : Application
 
     internal void ShowMain()
     {
-        (MainWindow as MainWindow)?.ShowForUser();
+        _mainWindow?.ShowForUser();
     }
 
     void ExitApp()
     {
-        // A Claude run would keep going after the app is gone and use up quota.
-        (MainWindow as MainWindow)?.StopBackgroundWork();
-        (MainWindow as MainWindow)?.SaveSettings();
+        // Stop any running translation and background Gemini process before exiting.
+        _mainWindow?.StopBackgroundWork();
+        _mainWindow?.SaveSettings();
         TrayIcon?.Dispose();
         Hotkey?.Dispose();
         _mutex?.ReleaseMutex();
@@ -191,7 +194,7 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs e)
     {
         // Also covers ending the app through Windows sign-out or shutdown, which skips ExitApp.
-        (MainWindow as MainWindow)?.StopBackgroundWork();
+        _mainWindow?.StopBackgroundWork();
         // A stopped Gemini process removes its files in the background; the app waits for that.
         GeminiServer.WaitForCleanup(TimeSpan.FromSeconds(3));
         TrayIcon?.Dispose();

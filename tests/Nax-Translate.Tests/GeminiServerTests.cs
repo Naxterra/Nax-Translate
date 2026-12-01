@@ -1,9 +1,10 @@
+using System.Collections.Concurrent;
 using System.IO;
 using System.Text.Json;
 
 namespace NaxTranslate.Tests;
 
-/// <summary>Covers the Gemini engine without starting the real Antigravity CLI.</summary>
+/// <summary>Covers the Gemini engine without starting the real agy CLI.</summary>
 public sealed class GeminiServerTests
 {
     static JsonElement Json(object value) => JsonSerializer.SerializeToElement(value);
@@ -11,16 +12,17 @@ public sealed class GeminiServerTests
     /// <summary>A fake "agy acp" process that answers like the real one, as seen in a live run.</summary>
     sealed class Connection : IGeminiConnection
     {
-        public readonly List<(string Method, JsonElement Parameters)> Calls = [];
-        readonly Queue<JsonElement> _notifications = new();
-        public readonly List<string> Forgotten = [];
+        public readonly ConcurrentQueue<(string Method, JsonElement Parameters)> Calls = new();
+        readonly ConcurrentQueue<JsonElement> _notifications = new();
+        public readonly ConcurrentQueue<string> Forgotten = new();
         public bool HasExited { get; private set; }
         public bool AgentAskedForSomething { get; set; }
         public bool SignedIn = true, ToolCall;
         public string StopReason = "end_turn";
-        /// <summary>What Antigravity announces after a session starts. Null sends no list at all.</summary>
+        /// <summary>What the agy CLI announces after a session starts. Null sends no list at all.</summary>
         public string[]? Commands = ["plan", "grill-me", "learn"];
         public GeminiRequestException? SessionError, PromptError;
+        public TaskCompletionSource<JsonElement>? HoldPrompt;
         public string Reply = "lang: DE\nThe delivery will not arrive tomorrow.";
         int _sessions;
 
@@ -28,7 +30,7 @@ public sealed class GeminiServerTests
         {
             ct.ThrowIfCancellationRequested();
             var p = Json(parameters);
-            Calls.Add((method, p));
+            Calls.Enqueue((method, p));
             switch (method)
             {
                 case "initialize": return Task.FromResult(Json(new { protocolVersion = 1 }));
@@ -41,6 +43,7 @@ public sealed class GeminiServerTests
                         { sessionUpdate = "available_commands_update", availableCommands = Commands.Select(c => new { name = c, description = "" }).ToArray() } } }));
                     return Task.FromResult(Json(new { sessionId = id }));
                 case "session/prompt":
+                    if (HoldPrompt is { } hold) return hold.Task.WaitAsync(ct);
                     if (PromptError != null) throw PromptError;
                     var sid = p.GetProperty("sessionId").GetString();
                     if (ToolCall)
@@ -55,12 +58,12 @@ public sealed class GeminiServerTests
 
         public IReadOnlyList<JsonElement> TakeNotifications()
         {
-            var all = _notifications.ToArray();
-            _notifications.Clear();
+            var all = new List<JsonElement>();
+            while (_notifications.TryDequeue(out var item)) all.Add(item);
             return all;
         }
 
-        public void ForgetSession(string sessionId) => Forgotten.Add(sessionId);
+        public void ForgetSession(string sessionId) => Forgotten.Enqueue(sessionId);
         public void Dispose() => HasExited = true;
         public int Count(string method) => Calls.Count(c => c.Method == method);
     }
@@ -101,8 +104,9 @@ public sealed class GeminiServerTests
             Assert.Single(connection.Calls, c => c.Method == "session/set_model" && c.Parameters.GetProperty("sessionId").GetString() == "session-1");
             var prompt = connection.Calls.Single(c => c.Method == "session/prompt").Parameters;
             Assert.Equal("session-1", prompt.GetProperty("sessionId").GetString());
-            Assert.Equal(ChatGptCli.BuildPrompt("Die Lieferung kommt morgen nicht an.", "en-US", "auto", "natural"),
+            Assert.Equal(TranslationPrompt.BuildPrompt("Die Lieferung kommt morgen nicht an.", "en-US", "auto", "natural"),
                 prompt.GetProperty("prompt")[0].GetProperty("text").GetString());
+            await WaitUntil(() => connection.Forgotten.Contains("session-1"));
             Assert.Contains(connection.Calls, c => c.Method == "session/close" && c.Parameters.GetProperty("sessionId").GetString() == "session-1");
             Assert.Contains("session-1", connection.Forgotten);
         }
@@ -194,10 +198,11 @@ public sealed class GeminiServerTests
     [Fact]
     public void backend_runs_the_translation_agent_with_its_own_data_folder_and_one_worker_per_session()
     {
-        var args = GeminiConnection.BuildArgs();
+        var args = GeminiConnection.BuildArgs(@"C:\temp\isolated\.gemini");
         Assert.Equal("acp", args[0]);
         Assert.Contains("--disable-telemetry", args);
         Assert.Contains("--include-default-customizations=false", args);
+        Assert.Contains("--gemini-dir=" + @"C:\temp\isolated\.gemini", args);
         Assert.Contains("--process-per-session", args);
         Assert.Equal(GeminiConnection.AgentName, args[args.ToList().IndexOf("--agent") + 1]);
         Assert.Contains("--app-data-dir=" + GeminiConnection.DataFolderName, args);
@@ -211,7 +216,7 @@ public sealed class GeminiServerTests
         foreach (var empty in new[] { "tools: []", "skills: []", "rules: []", "agents: []", "plugins: []", "hooks: []" })
             Assert.Contains(empty, agent);
         Assert.Contains("inheritMcp: false", agent);
-        Assert.Contains(ChatGptCli.TranslationInstructions, agent);
+        Assert.Contains(TranslationPrompt.Instructions, agent);
     }
 
     [Fact]
@@ -308,13 +313,13 @@ public sealed class GeminiServerTests
         var client = new GeminiServer(() => { var c = new Connection(); connections.Add(c); return c; });
         try
         {
-            await Translate(client);
+            await Translate(client, "first text");
             // The session for the next text is prepared in the background after this answer. Here
             // it fails, which must not leave the first process in use.
             connections[0].SessionError = new GeminiRequestException(-32603, "internal error");
-            await Translate(client);
+            await Translate(client, "second text");
             await WaitUntil(() => connections[0].HasExited);
-            await Translate(client);
+            await Translate(client, "third text");
             Assert.Equal(2, connections.Count);
             Assert.Equal(1, connections[1].Count("session/prompt"));
         }
@@ -423,7 +428,7 @@ public sealed class GeminiServerTests
     public async Task sign_in_that_ran_out_while_translating_is_reported_as_missing_sign_in()
     {
         // The wording agy 1.5.9 uses in its log when it has no valid sign-in.
-        var connection = new Connection { PromptError = new GeminiRequestException(-32603, "error getting token source: You are not logged into Antigravity.") };
+        var connection = new Connection { PromptError = new GeminiRequestException(-32603, "error getting token source: You are not logged into the CLI.") };
         var client = new GeminiServer(() => connection);
         await Assert.ThrowsAsync<GeminiSignInException>(() => Translate(client));
         Assert.True(connection.HasExited);
@@ -441,5 +446,128 @@ public sealed class GeminiServerTests
             Assert.Equal("strict", settings.RootElement.GetProperty("toolPermission").GetString());
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public async Task non_default_model_without_warmup_sets_model_only_once()
+    {
+        var connection = new Connection();
+        var client = new GeminiServer(() => connection);
+        try
+        {
+            await Translate(client, model: "gemini-4-pro");
+            var setModelCalls = connection.Calls
+                .Where(c => c.Method == "session/set_model" && c.Parameters.GetProperty("sessionId").GetString() == "session-1")
+                .ToArray();
+            Assert.Single(setModelCalls);
+            Assert.Equal("gemini-4-pro", setModelCalls[0].Parameters.GetProperty("modelId").GetString());
+        }
+        finally { client.Stop(); }
+    }
+
+    [Fact]
+    public void malformed_notifications_in_collect_answer_are_ignored_without_crashing()
+    {
+        var notes = new[]
+        {
+            Json(new { method = "session/update" }),
+            Json(new { method = "session/update", @params = new { sessionId = "s" } }),
+            Json(new { method = "session/update", @params = new { sessionId = "s", update = new { sessionUpdate = "agent_message_chunk", content = new { type = "text" } } } }),
+            Json(new { method = "session/update", @params = new { sessionId = "s", update = new { sessionUpdate = "agent_message_chunk", content = new { type = "text", text = "lang: EN\nHallo" } } } }),
+        };
+        Assert.Equal("lang: EN\nHallo", GeminiServer.CollectAnswer("s", notes, agentAsked: false));
+    }
+
+    [Fact]
+    public void parse_reply_extracts_language_and_translation_and_rejects_remarks()
+    {
+        Assert.Equal(("Hallo Welt", "EN"), TranslationPrompt.ParseReply("lang: en\nHallo Welt"));
+        Assert.Throws<UnusableReplyException>(() => TranslationPrompt.ParseReply("I could not find any text to translate."));
+        Assert.Throws<UnusableReplyException>(() => TranslationPrompt.ParseReply("lang: EN\n   "));
+    }
+
+    [Fact]
+    public async Task cancelling_a_translation_keeps_warm_backend_and_closes_only_cancelled_session()
+    {
+        var connections = 0;
+        var connection = new Connection { HoldPrompt = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+        var client = new GeminiServer(() => { connections++; return connection; });
+        try
+        {
+            using var cts = new CancellationTokenSource();
+            var pending = client.TranslateAsync("first draft", "en-US", "auto", null, "natural", cts.Token);
+            await WaitUntil(() => connection.Count("session/prompt") == 1);
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+
+            await WaitUntil(() => connection.Forgotten.Contains("session-1"));
+            Assert.False(connection.HasExited);
+            connection.HoldPrompt = null;
+            var (text, lang) = await Translate(client, "final sentence");
+            Assert.Equal(("The delivery will not arrive tomorrow.", "DE"), (text, lang));
+            Assert.Equal(1, connections);
+            Assert.Contains(connection.Calls, c => c.Method == "session/close" && c.Parameters.GetProperty("sessionId").GetString() == "session-1");
+        }
+        finally { client.Stop(); }
+    }
+
+    [Fact]
+    public async Task repeated_translation_uses_memory_cache_and_stop_clears_it()
+    {
+        var connection = new Connection();
+        var client = new GeminiServer(() => connection);
+        try
+        {
+            var first = await Translate(client, "Guten Morgen.");
+            var second = await Translate(client, "Guten Morgen.");
+            Assert.Equal(first, second);
+            Assert.Equal(1, connection.Count("session/prompt"));
+
+            // Different tone bypasses the cache.
+            await Translate(client, "Guten Morgen.", tone: "formal");
+            Assert.Equal(2, connection.Count("session/prompt"));
+
+            client.Stop();
+            var fresh = new Connection();
+            var client2 = new GeminiServer(() => fresh);
+            try
+            {
+                await Translate(client2, "Guten Morgen.");
+                client2.Stop();
+                await Translate(client2, "Guten Morgen.");
+                Assert.Equal(2, fresh.Count("session/prompt"));
+            }
+            finally { client2.Stop(); }
+        }
+        finally { client.Stop(); }
+    }
+
+    [Fact]
+    public void resolve_model_falls_back_to_available_low_gemini_model_when_requested_model_is_retired()
+    {
+        var available = new[] { "gemini-4-carbon-high", "gemini-4-hydrogen-low", "claude-sonnet-5-5-low" };
+        Assert.Equal("gemini-4-hydrogen-low", GeminiServer.ResolveModel("gemini-3.8-flash-low", available));
+        Assert.Equal("gemini-4-carbon-high", GeminiServer.ResolveModel("gemini-4-carbon-high", available));
+        Assert.Equal("gemini-4-neon-low", GeminiServer.ResolveModel("gemini-4-neon-low", []));
+    }
+
+    [Fact]
+    public async Task cache_is_bounded_and_evicts_oldest_entry()
+    {
+        var connection = new Connection();
+        var client = new GeminiServer(() => connection);
+        try
+        {
+            for (var i = 0; i < 33; i++)
+                await Translate(client, $"sentence-{i}");
+            Assert.Equal(33, connection.Count("session/prompt"));
+
+            // sentence-32 is still cached, sentence-0 was evicted.
+            await Translate(client, "sentence-32");
+            Assert.Equal(33, connection.Count("session/prompt"));
+            await Translate(client, "sentence-0");
+            Assert.Equal(34, connection.Count("session/prompt"));
+        }
+        finally { client.Stop(); }
     }
 }

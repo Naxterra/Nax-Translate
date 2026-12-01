@@ -13,75 +13,64 @@ public sealed class ConfigTests : IDisposable
     }
 
     [Fact]
-    public void new_settings_use_sol_for_chatgpt_without_changing_other_engines()
+    public void new_settings_use_default_engine_and_gemini_defaults()
     {
         var cfg = Config.Load(ConfigPath);
-        Assert.Equal("gpt-6.1-sol", cfg.ChatGptModel);
         Assert.Equal("classic", cfg.Engine);
-        Assert.Equal(ClaudeCli.DefaultModel, cfg.ClaudeModel);
-    }
-
-    [Fact]
-    public void stored_haiku_from_speed_default_moves_back_to_sonnet_once_and_later_choice_is_kept()
-    {
-        // 1.4.1 to 1.4.4 stored Haiku as the default; the translation checks showed it answering in
-        // the wrong language, so it moves back to Sonnet once.
-        Directory.CreateDirectory(_dir);
-        File.WriteAllText(ConfigPath, "{\"claude_model\":\"haiku\",\"claude_model_reviewed\":true}");
-        var cfg = Config.Load(ConfigPath);
-        Assert.Equal("sonnet", cfg.ClaudeModel);
-
-        // Haiku picked in the menu afterwards must survive a restart.
-        cfg.ClaudeModel = "haiku";
-        cfg.Save();
-        Assert.Equal("haiku", Config.Load(ConfigPath).ClaudeModel);
+        Assert.True(cfg.GeminiConnected);
+        Assert.Equal(GeminiServer.DefaultModel, cfg.GeminiModel);
+        Assert.Equal(TranslationPrompt.ToneNatural, cfg.GeminiTone);
     }
 
     [Theory]
-    [InlineData("{}", "gpt-6.1-sol")]
-    [InlineData("{\"chatgpt_model\":\"\"}", "gpt-6.1-sol")]
-    [InlineData("{\"chatgpt_model\":null}", "gpt-6.1-sol")]
-    [InlineData("{\"chatgpt_model\":\"  \"}", "gpt-6.1-sol")]
-    [InlineData("{\"chatgpt_model\":\"gpt-6-luna\"}", "gpt-6-luna")]
-    [InlineData("{\"chatgpt_model\":\"gpt-6.1-terra\"}", "gpt-6.1-terra")]
-    public void legacy_empty_model_uses_default_and_explicit_model_is_kept(string json, string expected)
+    [InlineData("{}", "gemini-4-neon-low")]
+    [InlineData("{\"gemini_model\":\"\"}", "gemini-4-neon-low")]
+    [InlineData("{\"gemini_model\":null}", "gemini-4-neon-low")]
+    [InlineData("{\"gemini_model\":\"  \"}", "gemini-4-neon-low")]
+    [InlineData("{\"gemini_model\":\"gemini-3.8-flash-low\"}", "gemini-4-neon-low")]
+    [InlineData("{\"gemini_model\":\"gemini-4-hydrogen-low\"}", "gemini-4-hydrogen-low")]
+    public void empty_gemini_model_uses_default_and_explicit_model_is_kept(string json, string expected)
     {
         Directory.CreateDirectory(_dir);
         File.WriteAllText(ConfigPath, json);
         var cfg = Config.Load(ConfigPath);
-        Assert.Equal(expected, cfg.ChatGptModel);
+        Assert.Equal(expected, cfg.GeminiModel);
         cfg.Save();
-        Assert.Equal(expected, Config.Load(ConfigPath).ChatGptModel);
+        Assert.Equal(expected, Config.Load(ConfigPath).GeminiModel);
     }
 
     [Fact]
-    public void chatgpt_engine_connection_model_and_tone_survive_restart()
+    public void gemini_engine_connection_model_and_tone_survive_restart()
     {
         var cfg = Config.Load(ConfigPath);
-        Assert.True(cfg.ChatGptConnected);
-        cfg.Engine = "chatgpt";
-        cfg.ChatGptConnected = false;
-        cfg.ChatGptModel = "example-model";
-        cfg.ChatGptTone = "formal";
-        cfg.ClaudeTone = "informal";
+        Assert.True(cfg.GeminiConnected);
+        cfg.Engine = "gemini";
+        cfg.GeminiConnected = false;
+        cfg.GeminiModel = "example-model";
+        cfg.GeminiTone = "formal";
         cfg.Save();
         var loaded = Config.Load(ConfigPath);
-        Assert.Equal("chatgpt", loaded.Engine);
-        Assert.False(loaded.ChatGptConnected);
-        Assert.Equal("example-model", loaded.ChatGptModel);
-        Assert.Equal("formal", loaded.ChatGptTone);
-        Assert.Equal("informal", loaded.ClaudeTone);
+        Assert.Equal("gemini", loaded.Engine);
+        Assert.False(loaded.GeminiConnected);
+        Assert.Equal("example-model", loaded.GeminiModel);
+        Assert.Equal("formal", loaded.GeminiTone);
     }
 
-    [Fact]
-    public void claude_disconnected_stays_disconnected_after_restart()
+    [Theory]
+    [InlineData("claude")]
+    [InlineData("chatgpt")]
+    [InlineData("unknown")]
+    public void removed_or_unknown_engine_in_existing_settings_falls_back_to_classic(string storedEngine)
     {
-        Assert.True(Config.Load(ConfigPath).ClaudeConnected, "Claude starts connected by default");
-        var cfg = Config.Load(ConfigPath);
-        cfg.ClaudeConnected = false;
-        cfg.Save();
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(ConfigPath, $$"""
+            {"engine":"{{storedEngine}}","claude_connected":false,"chatgpt_model":"gpt-6.1-sol","gemini_tone":"informal","tgt_lang":"tr"}
+            """);
 
-        Assert.False(Config.Load(ConfigPath).ClaudeConnected);
+        var cfg = Config.Load(ConfigPath);
+        Assert.Equal("classic", cfg.Engine);
+        Assert.Equal("informal", cfg.GeminiTone);
+        Assert.Equal("tr", cfg.TgtLang);
     }
 
     [Fact]
@@ -212,7 +201,7 @@ public sealed class ConfigTests : IDisposable
         older.Save();
         var old = Config.Load(Path.Combine(oldDir, "config.json"));
         old.RefreshToken = "refresh-secret-789";
-        old.Engine = "claude";
+        old.Engine = "nextgen";
         old.Save();
 
         Config.MoveLegacyFolders([oldDir, olderDir], newDir);
@@ -221,6 +210,6 @@ public sealed class ConfigTests : IDisposable
         Assert.True(Directory.Exists(olderDir), "the older folder must not be moved onto the new one");
         var moved = Config.Load(Path.Combine(newDir, "config.json"));
         Assert.Equal("refresh-secret-789", moved.RefreshToken);
-        Assert.Equal("claude", moved.Engine);
+        Assert.Equal("nextgen", moved.Engine);
     }
 }

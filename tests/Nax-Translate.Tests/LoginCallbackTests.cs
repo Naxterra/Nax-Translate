@@ -32,4 +32,17 @@ public class LoginCallbackTests
     {
         Assert.False(AuthManager.IsCallbackFor("not a link at all", "s3cret"));
     }
+
+    [Fact]
+    public void url_safe_base64_jwt_token_is_decoded_without_false_expiry()
+    {
+        // ">>>" and "???" produce '+' and '/' in standard base64, which become '-' and '_' in base64url.
+        var exp = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds();
+        var payload = $$"""{"sub":">>>???","exp":{{exp}}}""";
+        var encoded = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(payload))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        Assert.Contains('-', encoded);
+        Assert.Contains('_', encoded);
+        Assert.False(DeepLApi.IsTokenExpired($"hdr.{encoded}.sig"));
+    }
 }

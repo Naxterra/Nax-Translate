@@ -10,5 +10,5 @@ https://github.com/dotnet/runtime/blob/main/LICENSE.TXT
 https://github.com/dotnet/wpf/blob/main/LICENSE.TXT
 https://github.com/dotnet/winforms/blob/main/LICENSE.TXT
 
-Claude Code and Codex CLI are separately installed tools, not bundled components.
-Their own licenses, service terms and subscription limits apply when they are used.
+The agy CLI is a separately installed tool, not a bundled component.
+Its own license, service terms and plan limits apply when it is used.

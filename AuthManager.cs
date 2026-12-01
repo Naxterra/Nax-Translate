@@ -60,7 +60,7 @@ public static class AuthManager
 
             using var cts2 = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts2.CancelAfter(TimeSpan.FromMinutes(5));
-            cts2.Token.Register(() => callbackTcs.TrySetResult(null));
+            using var cancelReg = cts2.Token.Register(() => callbackTcs.TrySetResult(null));
 
             var callbackUrl = await callbackTcs.Task;
             if (callbackUrl == null) return null;
@@ -72,9 +72,12 @@ public static class AuthManager
         }
         finally
         {
-            _callbackTcs   = null;
-            _expectedState = null;
-            Scheme.RestoreLeftover();
+            if (ReferenceEquals(_callbackTcs, callbackTcs))
+            {
+                _callbackTcs   = null;
+                _expectedState = null;
+                Scheme.RestoreLeftover();
+            }
         }
     }
 

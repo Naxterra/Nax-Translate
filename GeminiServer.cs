@@ -6,7 +6,7 @@ using System.Text.Json;
 
 namespace NaxTranslate;
 
-public sealed class GeminiNotFoundException() : Exception("Antigravity CLI (agy.exe) was not found.");
+public sealed class GeminiNotFoundException() : Exception("The agy CLI (agy.exe) was not found.");
 public sealed class GeminiSignInException() : Exception(Loc.StatusGeminiNotSignedIn);
 
 /// <summary>One running "agy acp" process, spoken to with the Agent Client Protocol (JSON-RPC over stdio).</summary>
@@ -19,42 +19,74 @@ internal interface IGeminiConnection : IDisposable
     IReadOnlyList<JsonElement> TakeNotifications();
     /// <summary>True once the agent asked the app for anything (a permission, a file, a terminal). That never happens for a translation.</summary>
     bool AgentAskedForSomething { get; }
-    /// <summary>Removes what Antigravity stored for one finished session.</summary>
+    /// <summary>Removes what the agy CLI stored for one finished session.</summary>
     void ForgetSession(string sessionId);
 }
 
 /// <summary>
-/// Translates with Gemini through the installed Antigravity CLI and its Google sign-in. One process
+/// Translates with Gemini through the installed agy CLI and its Google sign-in. One process
 /// is kept ready while Gemini is picked; every text gets a new session with the app's own agent,
 /// which has no tools, rules, skills, plugins or MCP servers and replaces the general coding prompt.
-/// Antigravity's sessions are saved in the app's own data folder and removed after each translation.
+/// Sessions are saved in the app's own isolated folder and removed after each translation.
 /// </summary>
-public sealed class GeminiServer : IChatGptClient
+public sealed class GeminiServer : IGeminiClient
 {
-    /// <summary>Gemini 3.8 Flash with low thinking: about two seconds per sentence in a ready process.</summary>
-    public const string DefaultModel = "gemini-3.8-flash-low";
+    /// <summary>Gemini 4 Neon with low thinking: fast, high-quality translation in a ready process.</summary>
+    public const string DefaultModel = "gemini-4-neon-low";
 
     /// <summary>
-    /// Waits until every stopped Antigravity process has ended and its files are gone. A program
+    /// Waits until every stopped agy process has ended and its files are gone. A program
     /// calls this after Stop and before it exits, because the removal runs in the background.
     /// </summary>
     public static void WaitForCleanup(TimeSpan limit) => GeminiConnection.WaitForCleanup(limit);
 
-    internal static string NormalizeModel(string? model) =>
-        string.IsNullOrWhiteSpace(model) ? DefaultModel : model.Trim();
+    internal static string NormalizeModel(string? model)
+    {
+        if (string.IsNullOrWhiteSpace(model)) return DefaultModel;
+        var trimmed = model.Trim();
+        // Gemini 3.8 models were retired from the agy CLI; migrate saved configs automatically.
+        if (trimmed.StartsWith("gemini-3.8-", StringComparison.OrdinalIgnoreCase)) return DefaultModel;
+        return trimmed;
+    }
+
+    /// <summary>
+    /// Picks the requested model when the agy CLI offers it, or falls back to the best available
+    /// low-thinking Gemini model so future model retirements never break translation.
+    /// </summary>
+    internal static string ResolveModel(string requested, IReadOnlyList<string> available)
+    {
+        if (available.Count == 0) return requested;
+        if (available.Contains(requested, StringComparer.OrdinalIgnoreCase)) return requested;
+        if (available.Contains(DefaultModel, StringComparer.OrdinalIgnoreCase)) return DefaultModel;
+        return available.FirstOrDefault(m => m.StartsWith("gemini-", StringComparison.OrdinalIgnoreCase)
+                                             && !m.Contains("orchestrator", StringComparison.OrdinalIgnoreCase)
+                                             && m.EndsWith("-low", StringComparison.OrdinalIgnoreCase))
+            ?? available.FirstOrDefault(m => m.StartsWith("gemini-", StringComparison.OrdinalIgnoreCase)
+                                             && !m.Contains("orchestrator", StringComparison.OrdinalIgnoreCase))
+            ?? available[0];
+    }
 
     readonly Func<IGeminiConnection> _factory;
     readonly SemaphoreSlim _gate = new(1, 1);
     readonly object _state = new();
     readonly TimeSpan _timeout, _agentWait;
+    readonly LinkedList<CacheEntry> _cache = new();
+    int _cacheChars;
     CancellationTokenSource _generation = new();
     IGeminiConnection? _connection;
 
+    const int MaxCacheEntries = 32;
+    const int MaxCacheChars = 100_000;
+
+    readonly record struct CacheKey(string Text, string Target, string Source, string Model, string Tone);
+    readonly record struct CacheEntry(CacheKey Key, string Translation, string? DetectedLang, int Chars);
+
     // A session started ahead of time on the current connection, with its model already set, so a
-    // translation does not wait for Antigravity to start the session's worker process.
+    // translation does not wait for the agy CLI to start the session's worker process.
     string? _readySession;
     string _readyModel = DefaultModel;
     string _lastModel = DefaultModel;
+    IReadOnlyList<string> _availableModels = [];
 
     public GeminiServer() : this(() => new GeminiConnection()) { }
     internal GeminiServer(Func<IGeminiConnection> factory, TimeSpan? timeout = null, TimeSpan? agentWait = null)
@@ -89,16 +121,61 @@ public sealed class GeminiServer : IChatGptClient
             connection = _connection;
             _connection = null;
             _readySession = null;
-            // Cancelled inside the lock, as for ChatGPT, so no request outlives the disconnect unnoticed.
+            _availableModels = [];
+            _cache.Clear();
+            _cacheChars = 0;
+            // Cancelled inside the lock so no request outlives the disconnect unnoticed.
             previous.Cancel();
         }
         connection?.Dispose();
     }
 
+    bool TryGetCached(CacheKey key, out (string Text, string? DetectedLang) value)
+    {
+        lock (_state)
+        {
+            for (var node = _cache.First; node != null; node = node.Next)
+            {
+                if (node.Value.Key != key) continue;
+                _cache.Remove(node);
+                _cache.AddLast(node);
+                value = (node.Value.Translation, node.Value.DetectedLang);
+                return true;
+            }
+        }
+        value = default;
+        return false;
+    }
+
+    void RememberCached(CacheKey key, string translation, string? detectedLang, CancellationToken generation)
+    {
+        var chars = key.Text.Length + translation.Length;
+        if (chars > MaxCacheChars) return;
+        lock (_state)
+        {
+            if (generation.IsCancellationRequested) return;
+            for (var node = _cache.First; node != null; node = node.Next)
+            {
+                if (node.Value.Key != key) continue;
+                _cacheChars -= node.Value.Chars;
+                _cache.Remove(node);
+                break;
+            }
+            _cache.AddLast(new CacheEntry(key, translation, detectedLang, chars));
+            _cacheChars += chars;
+            while (_cache.Count > MaxCacheEntries || _cacheChars > MaxCacheChars)
+            {
+                var oldest = _cache.First!;
+                _cacheChars -= oldest.Value.Chars;
+                _cache.RemoveFirst();
+            }
+        }
+    }
+
     void DropConnection()
     {
         IGeminiConnection? connection;
-        lock (_state) { connection = _connection; _connection = null; _readySession = null; }
+        lock (_state) { connection = _connection; _connection = null; _readySession = null; _availableModels = []; }
         connection?.Dispose();
     }
 
@@ -109,23 +186,30 @@ public sealed class GeminiServer : IChatGptClient
     /// </summary>
     async Task<string?> PrepareSessionAsync(IGeminiConnection connection, string model, CancellationToken ct)
     {
-        var sessionId = await NewSessionAsync(connection, GeminiConnection.WorkingDirectoryOf(connection), ct);
-        if (sessionId == null) return null;
-        await connection.RequestAsync("session/set_model", new { sessionId, modelId = model }, ct);
+        var session = await NewSessionAsync(connection, GeminiConnection.WorkingDirectoryOf(connection), ct);
+        if (session == null) return null;
+        var (sessionId, available) = session.Value;
+        var effectiveModel = ResolveModel(model, available);
+        await connection.RequestAsync("session/set_model", new { sessionId, modelId = effectiveModel }, ct);
         await ConfirmTranslationAgentAsync(connection, sessionId, _agentWait, ct);
-        lock (_state) { _readySession = sessionId; _readyModel = model; }
+        lock (_state)
+        {
+            _readySession = sessionId;
+            _readyModel = effectiveModel;
+            if (available.Count > 0) _availableModels = available;
+        }
         return sessionId;
     }
 
     /// <summary>
-    /// The commands Antigravity 1.5.9 offers in a session of the app's agent. Its default coding agent
+    /// The commands agy 1.5.9+ offers in a session of the app's agent. Its default coding agent
     /// offers more, such as goal, compact, schedule and browser, which come with its built-in tools.
     /// </summary>
     internal static readonly IReadOnlySet<string> TranslationAgentCommands = new HashSet<string>(["plan", "grill-me", "learn"]);
 
     /// <summary>
     /// The session/new answer does not name the agent or its tools, so the app checks the command
-    /// list Antigravity announces right after a session starts. Text is only sent when that list
+    /// list the agy CLI announces right after a session starts. Text is only sent when that list
     /// arrived and holds nothing beyond the commands of the app's agent. A session of the default
     /// coding agent, or one whose list never arrives, is refused.
     /// </summary>
@@ -163,18 +247,25 @@ public sealed class GeminiServer : IChatGptClient
         return names;
     }
 
-    /// <summary>After a translation, prepares the session for the next one while the window shows the result.</summary>
-    async Task PrepareNextAsync(CancellationToken generation)
+    /// <summary>
+    /// Closes a finished or cancelled session in the background so the UI receives completed
+    /// translations immediately, and optionally prepares the next session while idle.
+    /// </summary>
+    async Task FinishSessionAsync(IGeminiConnection connection, string? sessionId, bool prepareNext, CancellationToken generation)
     {
         try
         {
             await _gate.WaitAsync(generation);
             try
             {
-                IGeminiConnection? connection;
+                IGeminiConnection? current;
                 string model;
-                lock (_state) { connection = _connection; model = _lastModel; if (_readySession != null) return; }
-                if (connection is not { HasExited: false }) return;
+                lock (_state) { current = _connection; model = _lastModel; }
+                if (!ReferenceEquals(current, connection) || connection.HasExited) return;
+                if (sessionId != null) await CloseSessionAsync(connection, sessionId);
+                if (!prepareNext) return;
+                lock (_state) if (_readySession != null) return;
+                if (connection.HasExited) return;
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(generation);
                 timeout.CancelAfter(TimeSpan.FromSeconds(20));
                 try { await PrepareSessionAsync(connection, model, timeout.Token); }
@@ -219,12 +310,23 @@ public sealed class GeminiServer : IChatGptClient
     }
 
     /// <summary>Starts a session, which needs a valid sign-in but makes no model request.</summary>
-    static async Task<string?> NewSessionAsync(IGeminiConnection connection, string cwd, CancellationToken ct)
+    static async Task<(string SessionId, IReadOnlyList<string> AvailableModels)?> NewSessionAsync(IGeminiConnection connection, string cwd, CancellationToken ct)
     {
         try
         {
             var result = await connection.RequestAsync("session/new", new { cwd, mcpServers = Array.Empty<object>() }, ct);
-            return result.TryGetProperty("sessionId", out var id) ? id.GetString() : null;
+            if (!result.TryGetProperty("sessionId", out var id) || id.GetString() is not { Length: > 0 } sessionId)
+                return null;
+            var available = new List<string>();
+            if (result.TryGetProperty("models", out var models) && models.ValueKind == JsonValueKind.Object
+                && models.TryGetProperty("availableModels", out var list) && list.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in list.EnumerateArray())
+                    if (item.ValueKind == JsonValueKind.Object && item.TryGetProperty("modelId", out var mid)
+                        && mid.ValueKind == JsonValueKind.String && mid.GetString() is { Length: > 0 } m)
+                        available.Add(m);
+            }
+            return (sessionId, available);
         }
         catch (GeminiRequestException ex) when (ex.IsSignInRequired) { return null; }
     }
@@ -268,59 +370,80 @@ public sealed class GeminiServer : IChatGptClient
     {
         ct.ThrowIfCancellationRequested();
         if (text.Length > DeepLApi.MaxChars) throw new ArgumentException($"Text exceeds {DeepLApi.MaxChars} characters.", nameof(text));
+        model = NormalizeModel(model);
+        tone = TranslationPrompt.NormalizeTone(tone);
+        var cacheKey = new CacheKey(text, target, source, model, tone);
+        if (TryGetCached(cacheKey, out var cached)) return cached;
+
         var generation = Generation;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct, generation);
         timeout.CancelAfter(_timeout);
         await WaitForGateAsync(timeout.Token, ct, generation, Loc.StatusGeminiTimeout);
-        model = NormalizeModel(model);
         var translated = false;
+        IGeminiConnection? activeConnection = null;
+        string? sessionToClose = null;
         try
         {
             var connection = await ReadyAsync(timeout.Token);
+            activeConnection = connection;
             string? sessionId;
             string readyModel;
-            lock (_state) { sessionId = _readySession; readyModel = _readyModel; _readySession = null; _lastModel = model; }
-            sessionId ??= await PrepareSessionAsync(connection, model, timeout.Token) ?? throw new GeminiSignInException();
+            IReadOnlyList<string> availableModels;
+            lock (_state) { sessionId = _readySession; readyModel = _readyModel; availableModels = _availableModels; _readySession = null; _lastModel = model; }
+            if (sessionId == null)
+            {
+                sessionId = await PrepareSessionAsync(connection, model, timeout.Token) ?? throw new GeminiSignInException();
+                lock (_state) { readyModel = _readyModel; availableModels = _availableModels; }
+            }
             lock (_state) if (_readySession == sessionId) _readySession = null;
-            if (connection is GeminiConnection) GeminiConnection.SweepSessions(GeminiConnection.DataRoot, [sessionId]);
-            try
+            sessionToClose = sessionId;
+            if (connection is GeminiConnection real) GeminiConnection.SweepSessions(real.DataDir, [sessionId]);
+            var effectiveModel = ResolveModel(model, availableModels);
+            if (!string.Equals(readyModel, effectiveModel, StringComparison.OrdinalIgnoreCase))
+                await connection.RequestAsync("session/set_model", new { sessionId, modelId = effectiveModel }, timeout.Token);
+            connection.TakeNotifications();
+            var result = await connection.RequestAsync("session/prompt", new
             {
-                if (readyModel != model)
-                    await connection.RequestAsync("session/set_model", new { sessionId, modelId = model }, timeout.Token);
-                connection.TakeNotifications();
-                var result = await connection.RequestAsync("session/prompt", new
-                {
-                    sessionId,
-                    prompt = new[] { new { type = "text", text = ChatGptCli.BuildPrompt(text, target, source, tone) } },
-                }, timeout.Token);
-                var answer = CollectAnswer(sessionId, connection.TakeNotifications(), connection.AgentAskedForSomething);
-                if (!result.TryGetProperty("stopReason", out var stop) || stop.GetString() != "end_turn")
-                    throw new Exception(Loc.StatusGeminiFailed);
-                translated = true;
-                return ClaudeCli.ParseReply(answer);
-            }
-            finally
+                sessionId,
+                prompt = new[] { new { type = "text", text = TranslationPrompt.BuildPrompt(text, target, source, tone) } },
+            }, timeout.Token);
+            var answer = CollectAnswer(sessionId, connection.TakeNotifications(), connection.AgentAskedForSomething);
+            if (!result.TryGetProperty("stopReason", out var stop) || stop.GetString() != "end_turn")
+                throw new Exception(Loc.StatusGeminiFailed);
+            var parsed = TranslationPrompt.ParseReply(answer);
+            translated = true;
+            RememberCached(cacheKey, parsed.Text, parsed.DetectedLang, generation);
+            return parsed;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested && !generation.IsCancellationRequested)
+        {
+            // Keep the warm agy acp parent process alive only when a confirmed session was already
+            // running and can be closed cleanly in the background. If cancellation interrupted
+            // initialize or session preparation, drop the connection so nothing uninitialized leaks.
+            if (sessionToClose == null || activeConnection is not { HasExited: false })
             {
-                // Closing ends the session's worker, so its saved conversation can be deleted at once.
-                if (!timeout.IsCancellationRequested) await CloseSessionAsync(connection, sessionId);
+                sessionToClose = null;
+                DropConnection();
             }
+            throw;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && !generation.IsCancellationRequested)
-        { DropConnection(); throw new TimeoutException(Loc.StatusGeminiTimeout); }
+        { sessionToClose = null; DropConnection(); throw new TimeoutException(Loc.StatusGeminiTimeout); }
         catch (UnusableReplyException) { throw; } // the connection is fine; the window asks once more
         // A sign-in that ran out while the app was open shows up on the prompt, not on session/new.
-        catch (GeminiRequestException ex) when (ex.IsSignInRequired) { DropConnection(); throw new GeminiSignInException(); }
-        catch { DropConnection(); throw; }        // no model retry; the request may already count against usage
+        catch (GeminiRequestException ex) when (ex.IsSignInRequired) { sessionToClose = null; DropConnection(); throw new GeminiSignInException(); }
+        catch { sessionToClose = null; DropConnection(); throw; } // no model retry; the request may already count against usage
         finally
         {
             _gate.Release();
-            if (translated) _ = PrepareNextAsync(generation);
+            if (activeConnection is { HasExited: false } && (sessionToClose != null || translated) && !generation.IsCancellationRequested)
+                _ = FinishSessionAsync(activeConnection, sessionToClose, prepareNext: translated, generation);
         }
     }
 
     /// <summary>
     /// Joins the answer chunks of one session. Any sign of a tool, or the agent asking the app for
-    /// something, ends the translation without showing the answer, as for ChatGPT.
+    /// something, ends the translation without showing the answer.
     /// </summary>
     internal static string CollectAnswer(string sessionId, IReadOnlyList<JsonElement> notifications, bool agentAsked)
     {
@@ -328,15 +451,17 @@ public sealed class GeminiServer : IChatGptClient
         var answer = new StringBuilder();
         foreach (var n in notifications)
         {
-            if (!n.TryGetProperty("method", out var method) || method.GetString() != "session/update") continue;
-            var p = n.GetProperty("params");
-            if (!p.TryGetProperty("sessionId", out var sid) || sid.GetString() != sessionId) continue;
-            var update = p.GetProperty("update");
-            var kind = update.TryGetProperty("sessionUpdate", out var k) ? k.GetString() : null;
+            if (n.ValueKind != JsonValueKind.Object) continue;
+            if (!n.TryGetProperty("method", out var method) || method.ValueKind != JsonValueKind.String || method.GetString() != "session/update") continue;
+            if (!n.TryGetProperty("params", out var p) || p.ValueKind != JsonValueKind.Object) continue;
+            if (!p.TryGetProperty("sessionId", out var sid) || sid.ValueKind != JsonValueKind.String || sid.GetString() != sessionId) continue;
+            if (!p.TryGetProperty("update", out var update) || update.ValueKind != JsonValueKind.Object) continue;
+            var kind = update.TryGetProperty("sessionUpdate", out var k) && k.ValueKind == JsonValueKind.String ? k.GetString() : null;
             if (kind is "tool_call" or "tool_call_update") throw new Exception(Loc.StatusGeminiUnexpectedTool);
-            if (kind == "agent_message_chunk" && update.TryGetProperty("content", out var content)
-                && content.TryGetProperty("type", out var type) && type.GetString() == "text")
-                answer.Append(content.GetProperty("text").GetString());
+            if (kind == "agent_message_chunk" && update.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Object
+                && content.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String && type.GetString() == "text"
+                && content.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String)
+                answer.Append(text.GetString());
         }
         return answer.ToString();
     }
@@ -347,8 +472,8 @@ internal sealed class GeminiRequestException(int? code, string message) : Except
 {
     /// <summary>The Agent Client Protocol's error code for "Authentication required".</summary>
     internal const int AuthRequiredCode = -32000;
-    /// <summary>How agy 1.5.9 words a missing sign-in in its own log.</summary>
-    internal const string NotSignedInText = "not logged into Antigravity";
+    /// <summary>How agy words a missing sign-in in its own log.</summary>
+    internal const string NotSignedInText = "not logged into";
     public int? Code { get; } = code;
     public bool IsSignInRequired => Code == AuthRequiredCode || Message.Contains(NotSignedInText, StringComparison.OrdinalIgnoreCase);
 }
@@ -507,19 +632,19 @@ internal sealed class AcpChannel
 
 /// <summary>
 /// A private "agy acp" process. It runs in its own working folder that holds only the app's agent
-/// definition, keeps Antigravity's data in the app's own subfolder of .gemini, and never opens a socket.
+/// definition, keeps its data in an isolated folder, and never opens a socket.
 /// </summary>
 internal sealed class GeminiConnection : IGeminiConnection
 {
     internal const string AgentName = "nax-translate";
-    /// <summary>Antigravity's data folder for the app, inside the .gemini folder. It only ever holds the app's sessions.</summary>
+    /// <summary>The agy data subfolder for the app. It only ever holds the app's sessions.</summary>
     internal const string DataFolderName = "nax-translate-agy";
 
     internal static string DataRoot =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", DataFolderName);
 
     /// <summary>
-    /// The app's agent. excludeDefaultComponents drops Antigravity's built-in tools and coding prompt,
+    /// The app's agent. excludeDefaultComponents drops the CLI's built-in tools and coding prompt,
     /// and the empty lists stop rules, skills, plugins, hooks, subagents and MCP servers from being
     /// inherited. The text after the heading is the whole system prompt.
     /// </summary>
@@ -532,17 +657,19 @@ internal sealed class GeminiConnection : IGeminiConnection
         "inheritMcp: false\nsubagent: false\nmainAgent: true\n" +
         "---\n" +
         "# Translation engine\n" +
-        ChatGptCli.TranslationInstructions + "\n";
+        TranslationPrompt.Instructions + "\n";
 
     /// <summary>
     /// --process-per-session serves every session from its own worker, which ends when the session
-    /// is closed. Only then does Antigravity release the session's saved conversation, so the app can
-    /// delete it right after each translation instead of keeping it until Gemini is disconnected.
+    /// is closed. --gemini-dir points the agy CLI at an empty private folder inside the working
+    /// directory so globally installed user plugins, rules, hooks and MCP servers in %USERPROFILE%\.gemini
+    /// are never loaded, while the Google sign-in in the Windows credential store still works.
     /// </summary>
-    internal static IReadOnlyList<string> BuildArgs() =>
+    internal static IReadOnlyList<string> BuildArgs(string geminiDir) =>
     [
         "acp", "--agent", AgentName, "--disable-telemetry",
-        "--include-default-customizations=false", "--app-data-dir=" + DataFolderName, "--process-per-session",
+        "--include-default-customizations=false", "--gemini-dir=" + geminiDir,
+        "--app-data-dir=" + DataFolderName, "--process-per-session",
     ];
 
     /// <summary>Removes API keys and gateway settings, so translations always use the Google sign-in.</summary>
@@ -568,7 +695,7 @@ internal sealed class GeminiConnection : IGeminiConnection
     }
 
     /// <summary>
-    /// Deletes the app's Antigravity data folder: the sessions of a run that ended without cleaning up,
+    /// Deletes the app's legacy agy data folder: the sessions of a run that ended without cleaning up,
     /// for example after a crash. Called at start and after the process is stopped.
     /// </summary>
     internal static void WipeData(string? root = null)
@@ -579,7 +706,7 @@ internal sealed class GeminiConnection : IGeminiConnection
     }
 
     /// <summary>
-    /// Antigravity's settings for the app's data folder. "strict" makes Antigravity ask the app
+    /// Settings for the app's isolated agy data folder. "strict" makes agy ask the app
     /// before every tool action, file reads included, and the app never allows one: a request ends
     /// the process. Checked with agy 1.5.9 on 2026-11-15: even its default coding agent then asked
     /// before writing or reading a file, and nothing was written while the request was unanswered.
@@ -612,6 +739,7 @@ internal sealed class GeminiConnection : IGeminiConnection
 
     readonly Process _process;
     readonly string _directory;
+    internal string DataDir { get; }
     readonly AcpChannel _channel;
     int _disposed;
     public bool AgentAskedForSomething => _channel.AgentAskedForSomething;
@@ -627,8 +755,10 @@ internal sealed class GeminiConnection : IGeminiConnection
     internal GeminiConnection()
     {
         var exe = FindExecutable() ?? throw new GeminiNotFoundException();
-        WriteSettings();
         _directory = TempWork.NewFolder();
+        var geminiDir = Path.Combine(_directory, ".gemini");
+        DataDir = Path.Combine(geminiDir, DataFolderName);
+        WriteSettings(DataDir);
         var agents = Path.Combine(_directory, ".agents", "agents");
         Directory.CreateDirectory(agents);
         File.WriteAllText(Path.Combine(agents, AgentName + ".md"), AgentDefinition, new UTF8Encoding(false));
@@ -639,7 +769,7 @@ internal sealed class GeminiConnection : IGeminiConnection
             StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
         };
         PrepareEnvironment(start.Environment);
-        foreach (var arg in BuildArgs()) start.ArgumentList.Add(arg);
+        foreach (var arg in BuildArgs(geminiDir)) start.ArgumentList.Add(arg);
         _process = new Process { StartInfo = start };
         try { _process.Start(); }
         catch (Win32Exception) { _process.Dispose(); TempWork.Remove(_directory); throw new GeminiNotFoundException(); }
@@ -672,19 +802,19 @@ internal sealed class GeminiConnection : IGeminiConnection
     public void ForgetSession(string sessionId)
     {
         if (!System.Text.RegularExpressions.Regex.IsMatch(sessionId, @"\A[A-Za-z0-9-]+\z")) return;
-        if (!TryDeleteSession(DataRoot, sessionId)) _ = RetryDeleteAsync(sessionId);
+        if (!TryDeleteSession(DataDir, sessionId)) _ = RetryDeleteAsync(DataDir, sessionId);
     }
 
-    static async Task RetryDeleteAsync(string sessionId)
+    static async Task RetryDeleteAsync(string root, string sessionId)
     {
         for (var i = 0; i < 25; i++)
         {
             await Task.Delay(200);
-            if (TryDeleteSession(DataRoot, sessionId)) return;
+            if (TryDeleteSession(root, sessionId)) return;
         }
     }
 
-    /// <summary>Deletes every file Antigravity keeps for one session. True when none is left.</summary>
+    /// <summary>Deletes every file the agy CLI keeps for one session. True when none is left.</summary>
     internal static bool TryDeleteSession(string root, string sessionId)
     {
         var done = true;
@@ -734,7 +864,53 @@ internal sealed class GeminiConnection : IGeminiConnection
         try { _process.WaitForExit(2000); } catch (Exception ex) when (ex is InvalidOperationException or Win32Exception) { }
         _process.Dispose();
         TempWork.Remove(_directory);
-        // Antigravity also keeps summaries and caches of the sessions; none of it is needed again.
+        // The agy CLI also keeps summaries and caches of the sessions; none of it is needed again.
         WipeData();
+    }
+}
+
+/// <summary>
+/// Private working folders for the Gemini engine, %TEMP%\Nax-Translate\&lt;id&gt;. Nothing of the
+/// owner's is ever in them, so leftovers can be removed without asking.
+/// </summary>
+internal static class TempWork
+{
+    internal static string Root => Path.Combine(Path.GetTempPath(), "Nax-Translate");
+
+    internal static string NewFolder()
+    {
+        var dir = Path.Combine(Root, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    /// <summary>Deletes the folder and, once it is the last one, the Nax-Translate folder too. True when it is gone.</summary>
+    internal static bool Remove(string dir)
+    {
+        try
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+            var parent = Path.GetDirectoryName(dir);
+            if (parent != null && Directory.Exists(parent) && !Directory.EnumerateFileSystemEntries(parent).Any())
+                Directory.Delete(parent);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return !Directory.Exists(dir); }
+    }
+
+    /// <summary>
+    /// Removes the folders a crashed or killed earlier run left behind. Called once at start, before
+    /// the first Gemini connection, so no folder in use is touched.
+    /// </summary>
+    internal static void RemoveLeftovers(string? root = null)
+    {
+        root ??= Root;
+        try
+        {
+            if (!Directory.Exists(root)) return;
+            foreach (var dir in Directory.EnumerateDirectories(root)) Remove(dir);
+            if (Directory.Exists(root) && !Directory.EnumerateFileSystemEntries(root).Any()) Directory.Delete(root);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 }

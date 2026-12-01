@@ -5,10 +5,7 @@ using NaxTranslate;
 
 // Opt-in live checks using synthetic text. Review meaning as well as language in the JSON output;
 // a successful request or correct source-language label does not prove translation accuracy.
-var engine = args.FirstOrDefault(a => a.StartsWith("--engine="))?[9..] ?? "chatgpt";
-if (engine is not ("chatgpt" or "claude" or "gemini")) throw new ArgumentException("Use --engine=chatgpt|claude|gemini.");
-var model = args.FirstOrDefault(a => a.StartsWith("--model="))?[8..]
-    ?? (engine == "claude" ? ClaudeCli.DefaultModel : engine == "gemini" ? GeminiServer.DefaultModel : ChatGptCli.DefaultModel);
+var model = args.FirstOrDefault(a => a.StartsWith("--model="))?[8..] ?? GeminiServer.DefaultModel;
 var suite = args.FirstOrDefault(a => a.StartsWith("--suite="))?[8..] ?? "all";
 if (!Regex.IsMatch(model, @"\A[A-Za-z0-9._-]+\z") || suite is not ("core" or "focused" or "edge" or "linguistic" or "short" or "holdout" or "all"))
     throw new ArgumentException("Use --model=<model> and --suite=core|focused|edge|linguistic|short|holdout|all.");
@@ -16,16 +13,10 @@ var output = Path.GetFullPath(args.FirstOrDefault(a => a.StartsWith("--output=")
     ?? Path.Combine("artifacts", $"translation-check-{model}-{suite}.json"));
 Directory.CreateDirectory(Path.GetDirectoryName(output)!);
 var results = new List<Result>();
-IChatGptClient client = engine == "gemini" ? new GeminiServer() : new ChatGptServer();
-using var claude = new ClaudeSession();
+IGeminiClient client = new GeminiServer();
 try
 {
-    if (engine == "claude")
-    {
-        claude.WarmUp(model);
-        if (!(await ClaudeCli.CheckAuthAsync()).LoggedIn) throw new InvalidOperationException("Claude is not signed in.");
-    }
-    else if (!await client.CheckAuthAsync()) throw new InvalidOperationException(engine + " is not signed in.");
+    if (!await client.CheckAuthAsync()) throw new InvalidOperationException("Gemini is not signed in.");
     var cases = new List<Case>();
     if (suite != "edge")
         foreach (var sample in (suite == "holdout" ? Corpus.Holdout : Corpus.Samples).Where(s => suite == "short" ? s.Id == "short"
@@ -41,13 +32,11 @@ try
         Result result;
         try
         {
-            var reply = engine == "claude"
-                ? await claude.TranslateAsync(test.Text, test.Target, test.Source, model, tone: test.Tone)
-                : await client.TranslateAsync(test.Text, test.Target, test.Source, model, test.Tone, default);
+            var reply = await client.TranslateAsync(test.Text, test.Target, test.Source, model, test.Tone, default);
             result = new(test, model, reply.Text, reply.DetectedLang, clock.Elapsed.TotalSeconds,
-                reply.DetectedLang != test.ExpectedSource ? "Unexpected source-language label" : null, engine);
+                reply.DetectedLang != test.ExpectedSource ? "Unexpected source-language label" : null, "gemini");
         }
-        catch (Exception e) { result = new(test, model, null, null, clock.Elapsed.TotalSeconds, e.GetType().Name + ": " + e.Message, engine); }
+        catch (Exception e) { result = new(test, model, null, null, clock.Elapsed.TotalSeconds, e.GetType().Name + ": " + e.Message, "gemini"); }
         results.Add(result);
         File.WriteAllText(output, JsonSerializer.Serialize(results, new JsonSerializerOptions { WriteIndented = true }));
         Console.WriteLine($"{test.Id} {test.Source}->{test.Target} ({test.ExpectedTarget}) {result.Seconds:F2}s: {result.Output?.Replace("\n", " | ") ?? result.Error}");

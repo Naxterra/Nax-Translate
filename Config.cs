@@ -41,25 +41,12 @@ public class Config
 
     [JsonPropertyName("src_lang")]  public string  SrcLang  { get; set; } = "auto";
     [JsonPropertyName("tgt_lang")]  public string  TgtLang  { get; set; } = "de";
-    // "classic" or "nextgen" for DeepL, "claude", "chatgpt", or "gemini".
+    // "classic" or "nextgen" for DeepL, or "gemini".
     [JsonPropertyName("engine")]    public string  Engine   { get; set; } = "classic";
-    // The model the Claude engine asks for, as an alias such as "sonnet" or "haiku".
-    [JsonPropertyName("claude_model")] public string ClaudeModel { get; set; } = ClaudeCli.DefaultModel;
-    // Set once a stored Haiku has been moved back to Sonnet, see Load.
-    [JsonPropertyName("claude_model_quality_reviewed")] public bool ClaudeModelQualityReviewed { get; set; }
-    // The tone of Claude translations: "natural", "formal" or "informal".
-    [JsonPropertyName("claude_tone")]  public string ClaudeTone  { get; set; } = ClaudeCli.ToneNatural;
-    // Whether Claude is connected. While it is not, nothing is sent to Claude and no Claude Code
-    // process is kept waiting.
-    [JsonPropertyName("claude_connected")] public bool ClaudeConnected { get; set; } = true;
-    [JsonPropertyName("chatgpt_connected")] public bool ChatGptConnected { get; set; } = true;
-    // Pin a translation model rather than inheriting the coding CLI's changing default.
-    [JsonPropertyName("chatgpt_model")] public string ChatGptModel { get; set; } = ChatGptCli.DefaultModel;
-    [JsonPropertyName("chatgpt_tone")] public string ChatGptTone { get; set; } = ClaudeCli.ToneNatural;
-    // Gemini through the Antigravity CLI: connected or not, the model, and its own tone.
+    // Gemini through the agy CLI: connected or not, the model, and its tone.
     [JsonPropertyName("gemini_connected")] public bool GeminiConnected { get; set; } = true;
     [JsonPropertyName("gemini_model")] public string GeminiModel { get; set; } = GeminiServer.DefaultModel;
-    [JsonPropertyName("gemini_tone")] public string GeminiTone { get; set; } = ClaudeCli.ToneNatural;
+    [JsonPropertyName("gemini_tone")] public string GeminiTone { get; set; } = TranslationPrompt.ToneNatural;
     // Whether the app starts with its window hidden, showing only the tray icon.
     [JsonPropertyName("start_in_tray")]    public bool StartInTray     { get; set; } = true;
     // Whether minimizing the window hides it to the tray instead of the taskbar.
@@ -80,18 +67,9 @@ public class Config
         }
         catch { cfg = new(); }
         cfg.FilePath = path;
-        cfg.ChatGptModel = ChatGptCli.NormalizeModel(cfg.ChatGptModel);
+        cfg.Engine       = NormalizeEngine(cfg.Engine);
         cfg.GeminiModel  = GeminiServer.NormalizeModel(cfg.GeminiModel);
-        // Versions 1.4.1 to 1.4.4 made Haiku the Claude default for speed. The translation checks
-        // then showed Haiku answering in the wrong language or not translating at all, while Sonnet
-        // got nearly every case right at almost the same speed. A stored Haiku therefore moves to
-        // Sonnet once. A model picked in the menu afterwards is kept.
-        if (!cfg.ClaudeModelQualityReviewed)
-        {
-            if (string.Equals(cfg.ClaudeModel, "haiku", StringComparison.OrdinalIgnoreCase))
-                cfg.ClaudeModel = ClaudeCli.DefaultModel;
-            cfg.ClaudeModelQualityReviewed = true;
-        }
+        cfg.GeminiTone   = TranslationPrompt.NormalizeTone(cfg.GeminiTone);
 
         cfg.DlAccess     = Unprotect(cfg.DlAccessProtected);
         cfg.RefreshToken = Unprotect(cfg.RefreshTokenProtected);
@@ -105,6 +83,9 @@ public class Config
         }
         return cfg;
     }
+
+    internal static string NormalizeEngine(string? engine) =>
+        engine is "classic" or "nextgen" or "gemini" ? engine : "classic";
 
     /// <summary>
     /// Moves the first of the given old folders that exists, newest name first. A folder is never

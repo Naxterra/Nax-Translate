@@ -187,7 +187,8 @@ public static class DeepLApi
         {
             var parts = token.Split('.');
             if (parts.Length != 3) return true;
-            var pad  = parts[1].PadRight((parts[1].Length + 3) / 4 * 4, '=');
+            var base64 = parts[1].Replace('-', '+').Replace('_', '/');
+            var pad = base64.PadRight((base64.Length + 3) / 4 * 4, '=');
             var json = Encoding.UTF8.GetString(Convert.FromBase64String(pad));
             using var doc = JsonDocument.Parse(json);
             if (!doc.RootElement.TryGetProperty("exp", out var exp)) return true;

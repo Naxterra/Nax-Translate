@@ -25,7 +25,7 @@ public sealed class HotkeyManager : IDisposable
     struct KBDLLHOOKSTRUCT { public uint vkCode, scanCode, flags, time; public IntPtr extra; }
 
     readonly LlKbProc _proc;   // must hold reference to prevent GC
-    readonly IntPtr   _hook;
+    IntPtr            _hook;
     readonly CtrlCCDetector _detector = new();
 
     public event Action? CtrlCCPressed;
@@ -48,13 +48,17 @@ public sealed class HotkeyManager : IDisposable
             else if (_detector.OnCDown((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0, DateTime.UtcNow))
                 // Small delay so the clipboard has the new content
                 Task.Delay(80).ContinueWith(_ =>
-                    Application.Current?.Dispatcher.Invoke(
+                    Application.Current?.Dispatcher.BeginInvoke(
                         () => CtrlCCPressed?.Invoke()));
         }
         return CallNextHookEx(_hook, nCode, wParam, lParam);
     }
 
-    public void Dispose() => UnhookWindowsHookEx(_hook);
+    public void Dispose()
+    {
+        var hook = Interlocked.Exchange(ref _hook, IntPtr.Zero);
+        if (hook != IntPtr.Zero) UnhookWindowsHookEx(hook);
+    }
 }
 
 /// <summary>
