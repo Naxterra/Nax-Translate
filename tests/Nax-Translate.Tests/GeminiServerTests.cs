@@ -24,7 +24,10 @@ public sealed class GeminiServerTests
         public GeminiRequestException? SessionError, PromptError;
         public TaskCompletionSource<JsonElement>? HoldPrompt;
         public string Reply = "lang: DE\nThe delivery will not arrive tomorrow.";
+        Action<JsonElement>? _onNotification;
         int _sessions;
+
+        public void SetNotificationHandler(Action<JsonElement>? handler) => _onNotification = handler;
 
         public Task<JsonElement> RequestAsync(string method, object parameters, CancellationToken ct)
         {
@@ -50,7 +53,11 @@ public sealed class GeminiServerTests
                         _notifications.Enqueue(Json(new { jsonrpc = "2.0", method = "session/update", @params = new { sessionId = sid, update = new { sessionUpdate = "tool_call", title = "run_command" } } }));
                     // The answer arrives in pieces, like the real agent_message_chunk updates.
                     foreach (var part in new[] { Reply[..Math.Min(9, Reply.Length)], Reply[Math.Min(9, Reply.Length)..] })
-                        _notifications.Enqueue(Json(new { jsonrpc = "2.0", method = "session/update", @params = new { sessionId = sid, update = new { sessionUpdate = "agent_message_chunk", content = new { type = "text", text = part } } } }));
+                    {
+                        var note = Json(new { jsonrpc = "2.0", method = "session/update", @params = new { sessionId = sid, update = new { sessionUpdate = "agent_message_chunk", content = new { type = "text", text = part } } } });
+                        _notifications.Enqueue(note);
+                        _onNotification?.Invoke(note);
+                    }
                     return Task.FromResult(Json(new { stopReason = StopReason }));
                 default: return Task.FromResult(Json(new { }));
             }
@@ -567,6 +574,23 @@ public sealed class GeminiServerTests
             Assert.Equal(33, connection.Count("session/prompt"));
             await Translate(client, "sentence-0");
             Assert.Equal(34, connection.Count("session/prompt"));
+        }
+        finally { client.Stop(); }
+    }
+
+    [Fact]
+    public async Task streaming_hides_language_header_and_emits_partial_translation_chunks()
+    {
+        var connection = new Connection { Reply = "lang: DE\nGuten Morgen." };
+        var client = new GeminiServer(() => connection);
+        try
+        {
+            var partials = new List<string>();
+            var (text, lang) = await client.TranslateAsync("Good morning.", "de", "auto", null, "natural", default, partials.Add);
+            Assert.Equal(("Guten Morgen.", "DE"), (text, lang));
+            Assert.Single(partials);
+            Assert.Equal("Guten Morgen.", partials[0]);
+            Assert.DoesNotContain(partials, p => p.Contains("lang:", StringComparison.OrdinalIgnoreCase));
         }
         finally { client.Stop(); }
     }

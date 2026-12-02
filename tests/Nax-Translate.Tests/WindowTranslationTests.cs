@@ -68,6 +68,7 @@ public sealed class WindowTranslationTests(WindowDispatcher dispatcher)
         public CancellationToken Token;
         public string Tone = "";
         public string Text = "", Target = "", Source = "";
+        public Action<string>? OnPartial;
         public readonly TaskCompletionSource<(string Text, string? DetectedLang)> Answer =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
@@ -83,9 +84,9 @@ public sealed class WindowTranslationTests(WindowDispatcher dispatcher)
         public Task<bool> Auth = Task.FromResult(true);
         public Task<bool> CheckAuthAsync(CancellationToken ct = default) => Auth.WaitAsync(ct);
         public Task<(string Text, string? DetectedLang)> TranslateAsync(string text, string target,
-            string source, string? model, string tone, CancellationToken ct)
+            string source, string? model, string tone, CancellationToken ct, Action<string>? onPartial = null)
         {
-            var request = new PendingGemini { Token = ct, Tone = tone, Text = text, Target = target, Source = source };
+            var request = new PendingGemini { Token = ct, Tone = tone, Text = text, Target = target, Source = source, OnPartial = onPartial };
             Requests.Add(request);
             FirstRequest.TrySetResult(request);
             return request.Answer.Task;
@@ -637,4 +638,29 @@ public sealed class WindowTranslationTests(WindowDispatcher dispatcher)
         Assert.Null(MainWindow.ParseGeometry("Infinity,0,940,560", new Rect(0, 0, 0, 0), 640, 400));
         Assert.Null(MainWindow.ParseGeometry("NaN,0,940,560", screen, 640, 400));
     }
+
+    [Fact]
+    public Task streaming_shows_partial_text_disables_copy_and_clears_on_failure() => dispatcher.Run(async () =>
+    {
+        using var h = new Harness(gemini: true);
+        var run = h.Start("Hello world");
+        var req = Assert.Single(h.Gemini.Requests);
+        req.OnPartial?.Invoke("Hallo");
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+        Assert.Equal("Hallo", h.Window.TgtBox.Text);
+        Assert.False(h.Window.CopyBtn.IsEnabled);
+
+        req.Answer.SetException(new Exception(Loc.StatusGeminiFailed));
+        await run;
+
+        Assert.Empty(h.Window.TgtBox.Text);
+        Assert.True(h.Window.CopyBtn.IsEnabled);
+
+        // A late partial callback arriving after a timeout/failure must never overwrite TgtBox or disable CopyBtn.
+        req.OnPartial?.Invoke("Late stale partial");
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Assert.Empty(h.Window.TgtBox.Text);
+        Assert.True(h.Window.CopyBtn.IsEnabled);
+    });
 }

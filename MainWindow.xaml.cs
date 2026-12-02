@@ -26,6 +26,7 @@ public partial class MainWindow : Window
     Task?                     _loginTask;
     int                       _geminiConnectionVersion;
     bool                      _busy;            // a translation is running right now
+    bool                      _streaming;       // partial Gemini text is currently displayed in TgtBox
     string                    _lastSrc = "";
     string?                   _detected;        // language detected in the shown translation
     bool                      _failed;          // last translation could not reach DeepL
@@ -378,16 +379,41 @@ public partial class MainWindow : Window
             return;
         }
 
+        var turnDone = 0;
+        void OnPartial(string partial)
+        {
+            if (Volatile.Read(ref turnDone) != 0) return;
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_stopped || Volatile.Read(ref turnDone) != 0 || ct.IsCancellationRequested || _cts.Token != ct) return;
+                _streaming = true;
+                CopyBtn.IsEnabled = false;
+                TgtBox.Text = partial;
+            });
+        }
+
+        void ClearPartialIfActive()
+        {
+            if (_cts.Token != ct || !_streaming) return;
+            _streaming = false;
+            CopyBtn.IsEnabled = true;
+            TgtBox.Text = "";
+        }
+
         // A model now and then answers with a remark instead of a translation ("I couldn't find
         // any text…"). That is asked once more; a second such answer is reported, never shown.
         async Task<(string Text, string? DetectedLang)> Run(string tgt)
         {
             try { return await RunOnce(tgt); }
-            catch (UnusableReplyException) when (!ct.IsCancellationRequested) { return await RunOnce(tgt); }
+            catch (UnusableReplyException) when (!ct.IsCancellationRequested)
+            {
+                ClearPartialIfActive();
+                return await RunOnce(tgt);
+            }
         }
 
         Task<(string Text, string? DetectedLang)> RunOnce(string tgt) => gemini
-            ? _geminiClient.TranslateAsync(src, tgt, srcLang, _cfg.GeminiModel, tone, ct)
+            ? _geminiClient.TranslateAsync(src, tgt, srcLang, _cfg.GeminiModel, tone, ct, OnPartial)
             : DeepLApi.TranslateAsync(src, tgt, srcLang, _token, nextGen, ct, http: _http);
 
         SetStatus(Loc.StatusTranslating);
@@ -437,11 +463,14 @@ public partial class MainWindow : Window
                 // that still looks like the source, because the model only polished the text.
                 if (!gemini || TranslationPrompt.LooksUntranslated(src, result.Text))
                 {
+                    ClearPartialIfActive();
                     result = await Run(sw.Tgt);
                     ct.ThrowIfCancellationRequested();
                 }
             }
 
+            _streaming = false;
+            CopyBtn.IsEnabled = true;
             TgtBox.Text = result.Text;
             _detected   = result.Detected;
             _failed = false;
@@ -449,10 +478,11 @@ public partial class MainWindow : Window
             _retry.Interval = FirstRetryDelay;
             SetStatus(Loc.StatusTranslated(result.Detected, engineName, started.Elapsed));
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) { ClearPartialIfActive(); }
         catch (GeminiNotFoundException)
         {
             if (ct.IsCancellationRequested) return;
+            ClearPartialIfActive();
             _failed = false;
             _lastSrc = "";
             SetStatus(Loc.StatusGeminiNotFound);
@@ -460,6 +490,7 @@ public partial class MainWindow : Window
         catch (OfflineException)
         {
             if (ct.IsCancellationRequested) return;
+            ClearPartialIfActive();
             _failed = true;
             if (!_retry.IsEnabled) _retry.Start();
             SetStatus(Loc.StatusOffline);
@@ -467,6 +498,7 @@ public partial class MainWindow : Window
         catch (LimitReachedException)
         {
             if (ct.IsCancellationRequested) return;
+            ClearPartialIfActive();
             // No automatic retry, because every attempt counts against the limit. The next edit
             // or Ctrl+Enter tries again.
             _failed  = false;
@@ -476,6 +508,7 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             if (ct.IsCancellationRequested) return;
+            ClearPartialIfActive();
             // Not a network problem, so retrying the same text would fail the same way.
             // Clearing _lastSrc lets Ctrl+Enter or the next edit try again.
             _failed  = false;
@@ -484,9 +517,18 @@ public partial class MainWindow : Window
         }
         finally
         {
+            Interlocked.Exchange(ref turnDone, 1);
             // Only the newest translation clears the flag. An older one that was cancelled must
             // not mark a newer one as finished.
-            if (_cts.Token == ct) _busy = false;
+            if (_cts.Token == ct)
+            {
+                _busy = false;
+                if (_streaming)
+                {
+                    _streaming = false;
+                    CopyBtn.IsEnabled = true;
+                }
+            }
         }
     }
 
@@ -519,6 +561,12 @@ public partial class MainWindow : Window
         _cts.Cancel();
         _busy    = false;
         _lastSrc = "";
+        if (_streaming)
+        {
+            _streaming = false;
+            CopyBtn.IsEnabled = true;
+            TgtBox.Text = "";
+        }
         SetStatus(Loc.StatusReady);
     }
 

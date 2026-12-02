@@ -21,6 +21,8 @@ internal interface IGeminiConnection : IDisposable
     bool AgentAskedForSomething { get; }
     /// <summary>Removes what the agy CLI stored for one finished session.</summary>
     void ForgetSession(string sessionId);
+    /// <summary>Registers a live callback for incoming session notifications while a prompt is streaming.</summary>
+    void SetNotificationHandler(Action<JsonElement>? handler) { }
 }
 
 /// <summary>
@@ -368,7 +370,7 @@ public sealed class GeminiServer : IGeminiClient
     }
 
     public async Task<(string Text, string? DetectedLang)> TranslateAsync(string text, string target,
-        string source, string? model, string tone, CancellationToken ct)
+        string source, string? model, string tone, CancellationToken ct, Action<string>? onPartial = null)
     {
         ct.ThrowIfCancellationRequested();
         if (text.Length > DeepLApi.MaxChars) throw new ArgumentException($"Text exceeds {DeepLApi.MaxChars} characters.", nameof(text));
@@ -404,11 +406,35 @@ public sealed class GeminiServer : IGeminiClient
             if (!string.Equals(readyModel, effectiveModel, StringComparison.OrdinalIgnoreCase))
                 await connection.RequestAsync("session/set_model", new { sessionId, modelId = effectiveModel }, timeout.Token);
             connection.TakeNotifications();
-            var result = await connection.RequestAsync("session/prompt", new
+
+            var streamed = onPartial != null ? new StringBuilder() : null;
+            var timeoutToken = timeout.Token;
+            var promptDone = 0;
+            if (onPartial != null)
             {
-                sessionId,
-                prompt = new[] { new { type = "text", text = TranslationPrompt.BuildPrompt(text, target, source, tone) } },
-            }, timeout.Token);
+                connection.SetNotificationHandler(note =>
+                {
+                    if (Volatile.Read(ref promptDone) != 0 || timeoutToken.IsCancellationRequested) return;
+                    if (TryExtractTextChunk(sessionId, note) is not { Length: > 0 } chunk) return;
+                    streamed!.Append(chunk);
+                    if (Volatile.Read(ref promptDone) == 0 && TranslationPrompt.VisiblePart(streamed.ToString()) is { } visible)
+                        onPartial(visible);
+                });
+            }
+            JsonElement result;
+            try
+            {
+                result = await connection.RequestAsync("session/prompt", new
+                {
+                    sessionId,
+                    prompt = new[] { new { type = "text", text = TranslationPrompt.BuildPrompt(text, target, source, tone) } },
+                }, timeoutToken);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref promptDone, 1);
+                if (onPartial != null) connection.SetNotificationHandler(null);
+            }
             var answer = CollectAnswer(sessionId, connection.TakeNotifications(), connection.AgentAskedForSomething);
             if (!result.TryGetProperty("stopReason", out var stop) || stop.GetString() != "end_turn")
                 throw new Exception(Loc.StatusGeminiFailed);
@@ -467,6 +493,19 @@ public sealed class GeminiServer : IGeminiClient
         }
         return answer.ToString();
     }
+
+    static string? TryExtractTextChunk(string sessionId, JsonElement n)
+    {
+        if (n.ValueKind != JsonValueKind.Object) return null;
+        if (!n.TryGetProperty("method", out var method) || method.ValueKind != JsonValueKind.String || method.GetString() != "session/update") return null;
+        if (!n.TryGetProperty("params", out var p) || p.ValueKind != JsonValueKind.Object) return null;
+        if (!p.TryGetProperty("sessionId", out var sid) || sid.ValueKind != JsonValueKind.String || sid.GetString() != sessionId) return null;
+        if (!p.TryGetProperty("update", out var update) || update.ValueKind != JsonValueKind.Object) return null;
+        if (!update.TryGetProperty("sessionUpdate", out var k) || k.ValueKind != JsonValueKind.String || k.GetString() != "agent_message_chunk") return null;
+        if (!update.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.Object) return null;
+        if (!content.TryGetProperty("type", out var type) || type.ValueKind != JsonValueKind.String || type.GetString() != "text") return null;
+        return content.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String ? text.GetString() : null;
+    }
 }
 
 /// <summary>An error answer to a JSON-RPC request.</summary>
@@ -502,6 +541,7 @@ internal sealed class AcpChannel
     string? _closed;
     int _id;
     volatile bool _agentAsked;
+    Action<JsonElement>? _onNotification;
 
     public AcpChannel(TextReader output, TextWriter input, Action onToolUse)
     {
@@ -511,6 +551,7 @@ internal sealed class AcpChannel
 
     public bool AgentAskedForSomething => _agentAsked;
     public bool IsClosed { get { lock (_lock) return _closed != null; } }
+    public void SetNotificationHandler(Action<JsonElement>? handler) => Volatile.Write(ref _onNotification, handler);
 
     public async Task<JsonElement> RequestAsync(string method, object parameters, CancellationToken ct)
     {
@@ -584,9 +625,12 @@ internal sealed class AcpChannel
                 }
                 if (hasMethod)
                 {
-                    if (IsToolUpdate(message)) ToolUsed();
+                    var isTool = IsToolUpdate(message);
+                    if (isTool) ToolUsed();
                     bool full;
                     lock (_lock) { full = _notifications.Count >= MaxNotifications; if (!full) _notifications.Enqueue(message); }
+                    if (!isTool && !full && Volatile.Read(ref _onNotification) is { } notify)
+                        try { notify(message); } catch (Exception) { }
                     if (full) break;
                     continue;
                 }
@@ -796,6 +840,7 @@ internal sealed class GeminiConnection : IGeminiConnection
         _channel.RequestAsync(method, parameters, ct);
 
     public IReadOnlyList<JsonElement> TakeNotifications() => _channel.TakeNotifications();
+    public void SetNotificationHandler(Action<JsonElement>? handler) => _channel.SetNotificationHandler(handler);
 
     /// <summary>
     /// Deletes a closed session's saved conversation and side files. The session's worker releases

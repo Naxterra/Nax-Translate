@@ -16,7 +16,7 @@ public interface IGeminiClient
     void Stop() { }
     Task<bool> CheckAuthAsync(CancellationToken ct = default);
     Task<(string Text, string? DetectedLang)> TranslateAsync(string text, string target, string source,
-        string? model, string tone, CancellationToken ct);
+        string? model, string tone, CancellationToken ct, Action<string>? onPartial = null);
 }
 
 /// <summary>
@@ -127,6 +127,21 @@ public static class TranslationPrompt
             if (text.Length > 0) return (text, m.Groups[1].Value.ToUpperInvariant());
         }
         throw new UnusableReplyException();
+    }
+
+    /// <summary>
+    /// Returns the translation text that can be streamed live to the output box once the opening
+    /// "lang: XX" line is complete. Returns null until that header arrives, so the language line
+    /// itself and non-translation remarks never flash in the output box.
+    /// </summary>
+    internal static string? VisiblePart(string partial)
+    {
+        var t = partial.Replace("\r\n", "\n").TrimStart('\n', ' ');
+        var nl = t.IndexOf('\n');
+        if (nl <= 0) return null;
+        if (!LangLine.IsMatch(t[..nl].Trim())) return null;
+        var body = t[(nl + 1)..].TrimStart('\n', ' ');
+        return body.Length > 0 ? body : null;
     }
 
     /// <summary>
