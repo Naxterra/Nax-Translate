@@ -31,8 +31,8 @@ internal interface IGeminiConnection : IDisposable
 /// </summary>
 public sealed class GeminiServer : IGeminiClient
 {
-    /// <summary>Gemini 4 Neon with low thinking: fast, high-quality translation in a ready process.</summary>
-    public const string DefaultModel = "gemini-4-neon-low";
+    /// <summary>Gemini 4 Hydrogen with low thinking: the fastest Gemini 4 tier for low-latency translation.</summary>
+    public const string DefaultModel = "gemini-4-hydrogen-low";
 
     /// <summary>
     /// Waits until every stopped agy process has ended and its files are gone. A program
@@ -44,8 +44,10 @@ public sealed class GeminiServer : IGeminiClient
     {
         if (string.IsNullOrWhiteSpace(model)) return DefaultModel;
         var trimmed = model.Trim();
-        // Gemini 3.8 models were retired from the agy CLI; migrate saved configs automatically.
-        if (trimmed.StartsWith("gemini-3.8-", StringComparison.OrdinalIgnoreCase)) return DefaultModel;
+        // Retired Gemini 3.8 models and the slower 1.6.0 Neon default migrate to Hydrogen Low.
+        if (trimmed.StartsWith("gemini-3.8-", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("gemini-4-neon-low", StringComparison.OrdinalIgnoreCase))
+            return DefaultModel;
         return trimmed;
     }
 

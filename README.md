@@ -36,7 +36,7 @@ The agy CLI saves every session as a conversation. The app isolates these in its
 
 While Gemini is picked, a switch next to the target language sets the tone. **Natural** (the default) translates the way people in Germany would naturally say it and picks du or Sie to suit the text. **Formal** always uses Sie, and **Informal** always uses du. The choice is saved, and changing it translates the current text again.
 
-**⚙ Einstellungen → Gemini trennen** stops Gemini and blocks further sends; **Mit Gemini verbinden** checks the sign-in and reconnects. The model is **Gemini 4 Neon with low thinking** (`gemini-4-neon-low`), and if a configured model is later retired the app automatically falls back to an available low-thinking Gemini model. To select another model, set `"gemini_model"` in the app's settings file to one of the names `agy models` lists.
+**⚙ Einstellungen → Gemini trennen** stops Gemini and blocks further sends; **Mit Gemini verbinden** checks the sign-in and reconnects. The model is **Gemini 4 Hydrogen with low thinking** (`gemini-4-hydrogen-low`), and if a configured model is later retired the app automatically falls back to an available low-thinking Gemini model. To select another model, set `"gemini_model"` in the app's settings file to one of the names `agy models` lists.
 
 ## Installation
 

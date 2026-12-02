@@ -23,12 +23,13 @@ public sealed class ConfigTests : IDisposable
     }
 
     [Theory]
-    [InlineData("{}", "gemini-4-neon-low")]
-    [InlineData("{\"gemini_model\":\"\"}", "gemini-4-neon-low")]
-    [InlineData("{\"gemini_model\":null}", "gemini-4-neon-low")]
-    [InlineData("{\"gemini_model\":\"  \"}", "gemini-4-neon-low")]
-    [InlineData("{\"gemini_model\":\"gemini-3.8-flash-low\"}", "gemini-4-neon-low")]
-    [InlineData("{\"gemini_model\":\"gemini-4-hydrogen-low\"}", "gemini-4-hydrogen-low")]
+    [InlineData("{}", "gemini-4-hydrogen-low")]
+    [InlineData("{\"gemini_model\":\"\"}", "gemini-4-hydrogen-low")]
+    [InlineData("{\"gemini_model\":null}", "gemini-4-hydrogen-low")]
+    [InlineData("{\"gemini_model\":\"  \"}", "gemini-4-hydrogen-low")]
+    [InlineData("{\"gemini_model\":\"gemini-3.8-flash-low\"}", "gemini-4-hydrogen-low")]
+    [InlineData("{\"gemini_model\":\"gemini-4-neon-low\"}", "gemini-4-hydrogen-low")]
+    [InlineData("{\"gemini_model\":\"gemini-4-carbon-low\"}", "gemini-4-carbon-low")]
     public void empty_gemini_model_uses_default_and_explicit_model_is_kept(string json, string expected)
     {
         Directory.CreateDirectory(_dir);
