@@ -398,11 +398,12 @@ public partial class MainWindow : Window
             _streaming = false;
             CopyBtn.IsEnabled = true;
             TgtBox.Text = "";
+            SetExplanation(null);
         }
 
         // A model now and then answers with a remark instead of a translation ("I couldn't find
         // any text…"). That is asked once more; a second such answer is reported, never shown.
-        async Task<(string Text, string? DetectedLang)> Run(string tgt)
+        async Task<(string Text, string? DetectedLang, string? Explanation)> Run(string tgt)
         {
             try { return await RunOnce(tgt); }
             catch (UnusableReplyException) when (!ct.IsCancellationRequested)
@@ -412,16 +413,20 @@ public partial class MainWindow : Window
             }
         }
 
-        Task<(string Text, string? DetectedLang)> RunOnce(string tgt) => gemini
-            ? _geminiClient.TranslateAsync(src, tgt, srcLang, _cfg.GeminiModel, tone, ct, OnPartial)
-            : DeepLApi.TranslateAsync(src, tgt, srcLang, _token, nextGen, ct, http: _http);
+        async Task<(string Text, string? DetectedLang, string? Explanation)> RunOnce(string tgt)
+        {
+            if (gemini)
+                return await _geminiClient.TranslateAsync(src, tgt, srcLang, _cfg.GeminiModel, tone, ct, OnPartial, explain: true);
+            var (text, detected) = await DeepLApi.TranslateAsync(src, tgt, srcLang, _token, nextGen, ct, http: _http);
+            return (text, detected, null);
+        }
 
         SetStatus(Loc.StatusTranslating);
         var started = System.Diagnostics.Stopwatch.StartNew();
         _busy = true;
         try
         {
-            (string Text, string? Detected) result;
+            (string Text, string? Detected, string? Explanation) result;
             try
             {
                 result = await Run(tgtLang);
@@ -472,6 +477,7 @@ public partial class MainWindow : Window
             _streaming = false;
             CopyBtn.IsEnabled = true;
             TgtBox.Text = result.Text;
+            SetExplanation(result.Explanation);
             _detected   = result.Detected;
             _failed = false;
             _retry.Stop();
@@ -669,8 +675,9 @@ public partial class MainWindow : Window
         // in typing before sending. A paste is sent at once, see SrcBox_Changed.
         _debounce.Interval = TimeSpan.FromMilliseconds(_gemini ? 1000 : 800);
         UpdateBadge();
-        // Gemini remembers its tone; DeepL hides the tone switch.
+        // Gemini remembers its tone; DeepL hides the tone switch and word explanation.
         TonePanel.Visibility = _gemini ? Visibility.Visible : Visibility.Collapsed;
+        if (!_gemini) SetExplanation(null);
         _changingTone = true;
         try
         {
@@ -710,6 +717,7 @@ public partial class MainWindow : Window
 
         _detected = null;
         _lastSrc  = "";
+        SetExplanation(null);
         if (TgtBox.Text.Length > 0)
         {
             _loadingClipboard = true;
@@ -724,6 +732,7 @@ public partial class MainWindow : Window
     {
         SrcBox.Clear();
         TgtBox.Clear();
+        SetExplanation(null);
         _detected = null;
         _lastSrc  = "";
         SetStatus(Loc.StatusReady);
@@ -1024,6 +1033,7 @@ public partial class MainWindow : Window
         ConnectLabel.Text       = Loc.BtnConnect;
         ClearLabel.Text         = Loc.BtnClear;
         CopyLabel.Text          = Loc.BtnCopy;
+        NoteHeader.Text         = Loc.WordMeaning;
         MenuItemLogin.Header    = Loc.MenuLogin;
         MenuItemSwitch.Header   = Loc.MenuSwitch;
         MenuItemLogout.Header   = Loc.MenuLogout;
@@ -1062,6 +1072,13 @@ public partial class MainWindow : Window
     }
 
     void SetStatus(string text) => StatusText.Text = text;
+
+    void SetExplanation(string? explanation)
+    {
+        var hasNote = !string.IsNullOrWhiteSpace(explanation);
+        NoteBox.Text = hasNote ? explanation!.Trim() : "";
+        NoteCard.Visibility = hasNote ? Visibility.Visible : Visibility.Collapsed;
+    }
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern bool InvalidateRect(IntPtr hwnd, IntPtr rect, bool erase);

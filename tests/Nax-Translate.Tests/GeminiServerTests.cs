@@ -75,9 +75,9 @@ public sealed class GeminiServerTests
         public int Count(string method) => Calls.Count(c => c.Method == method);
     }
 
-    static Task<(string Text, string? DetectedLang)> Translate(GeminiServer client, string text = "Die Lieferung kommt morgen nicht an.",
-        string? model = null, string tone = "natural") =>
-        client.TranslateAsync(text, "en-US", "auto", model, tone, default);
+    static Task<(string Text, string? DetectedLang, string? Explanation)> Translate(GeminiServer client, string text = "Die Lieferung kommt morgen nicht an.",
+        string? model = null, string tone = "natural", bool explain = false) =>
+        client.TranslateAsync(text, "en-US", "auto", model, tone, default, explain: explain);
 
     [Fact]
     public async Task warmup_checks_sign_in_and_prepares_a_session_without_sending_text()
@@ -104,7 +104,7 @@ public sealed class GeminiServerTests
         try
         {
             await client.CheckAuthAsync();
-            var (text, lang) = await Translate(client);
+            var (text, lang, _) = await Translate(client);
             Assert.Equal(("The delivery will not arrive tomorrow.", "DE"), (text, lang));
             // No second session was needed for the text, and its model was not set again. (The next
             // session, prepared in the background afterwards, has its own model call.)
@@ -510,7 +510,7 @@ public sealed class GeminiServerTests
             await WaitUntil(() => connection.Forgotten.Contains("session-1"));
             Assert.False(connection.HasExited);
             connection.HoldPrompt = null;
-            var (text, lang) = await Translate(client, "final sentence");
+            var (text, lang, _) = await Translate(client, "final sentence");
             Assert.Equal(("The delivery will not arrive tomorrow.", "DE"), (text, lang));
             Assert.Equal(1, connections);
             Assert.Contains(connection.Calls, c => c.Method == "session/close" && c.Parameters.GetProperty("sessionId").GetString() == "session-1");
@@ -586,12 +586,44 @@ public sealed class GeminiServerTests
         try
         {
             var partials = new List<string>();
-            var (text, lang) = await client.TranslateAsync("Good morning.", "de", "auto", null, "natural", default, partials.Add);
+            var (text, lang, _) = await client.TranslateAsync("Good morning.", "de", "auto", null, "natural", default, partials.Add);
             Assert.Equal(("Guten Morgen.", "DE"), (text, lang));
             Assert.Single(partials);
             Assert.Equal("Guten Morgen.", partials[0]);
             Assert.DoesNotContain(partials, p => p.Contains("lang:", StringComparison.OrdinalIgnoreCase));
         }
         finally { client.Stop(); }
+    }
+
+    [Fact]
+    public async Task word_lookup_requests_original_language_explanation_and_keeps_translation_clean()
+    {
+        var connection = new Connection
+        {
+            Reply = "lang: DE\nhard shoulder\n\nnote: Der befestigte Seitenstreifen auf Autobahnen für Pannen- und Notfälle."
+        };
+        var client = new GeminiServer(() => connection);
+        try
+        {
+            var partials = new List<string>();
+            var (text, lang, note) = await client.TranslateAsync("Standstreifen", "en-US", "de", null, "natural", default, partials.Add, explain: true);
+            Assert.Equal(("hard shoulder", "DE"), (text, lang));
+            Assert.Equal("Der befestigte Seitenstreifen auf Autobahnen für Pannen- und Notfälle.", note);
+            Assert.DoesNotContain(partials, p => p.Contains("note:", StringComparison.OrdinalIgnoreCase));
+            var sentPrompt = connection.Calls.Single(c => c.Method == "session/prompt").Parameters.GetProperty("prompt")[0].GetProperty("text").GetString();
+            Assert.Contains("original source language", sentPrompt);
+        }
+        finally { client.Stop(); }
+    }
+
+    [Fact]
+    public void is_word_or_phrase_matches_only_short_single_line_expressions()
+    {
+        Assert.True(TranslationPrompt.IsWordOrPhrase("Standstreifen"));
+        Assert.True(TranslationPrompt.IsWordOrPhrase("emniyet şeridi"));
+        Assert.True(TranslationPrompt.IsWordOrPhrase("auf jeden Fall"));
+        Assert.False(TranslationPrompt.IsWordOrPhrase("Das ist ein ganzer Satz mit mehr als drei Wörtern."));
+        Assert.False(TranslationPrompt.IsWordOrPhrase("Zeile eins\nZeile zwei"));
+        Assert.False(TranslationPrompt.IsWordOrPhrase("12345"));
     }
 }

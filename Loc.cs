@@ -37,6 +37,7 @@ public static class Loc
     public static string StatusGeminiAgentUnconfirmed => En ? "The agy CLI did not confirm the tool-free translation agent, so no text was sent. An update of the agy CLI may need a newer Nax-Translate." : "Die agy CLI hat den Übersetzungsagenten ohne Werkzeuge nicht bestätigt, daher wurde kein Text gesendet. Nach einem Update der agy CLI ist eventuell ein neueres Nax-Translate nötig.";
     public static string BtnClear        => En ? "Clear"                                   : "Löschen";
     public static string BtnCopy         => En ? "Copy"                                    : "Kopieren";
+    public static string WordMeaning     => En ? "Meaning"                                 : "Bedeutung";
     public static string StatusReady     => En ? "Ready"                                   : "Bereit";
     public static string StatusChecking  => En ? "Checking login…"                         : "Anmeldung wird geprüft…";
     public static string StatusBrowser   => En ? "Log in in the browser, then click \"Open app\". If nothing happens, copy the page address from the address bar."

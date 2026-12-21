@@ -68,9 +68,13 @@ public sealed class WindowTranslationTests(WindowDispatcher dispatcher)
         public CancellationToken Token;
         public string Tone = "";
         public string Text = "", Target = "", Source = "";
+        public bool Explain;
         public Action<string>? OnPartial;
-        public readonly TaskCompletionSource<(string Text, string? DetectedLang)> Answer =
+        public readonly TaskCompletionSource<(string Text, string? DetectedLang, string? Explanation)> Answer =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void SetResult(string text, string? detected, string? explanation = null) =>
+            Answer.SetResult((text, detected, explanation));
     }
 
     sealed class FakeGemini : IGeminiClient
@@ -83,10 +87,10 @@ public sealed class WindowTranslationTests(WindowDispatcher dispatcher)
         public void Stop() => Stops++;
         public Task<bool> Auth = Task.FromResult(true);
         public Task<bool> CheckAuthAsync(CancellationToken ct = default) => Auth.WaitAsync(ct);
-        public Task<(string Text, string? DetectedLang)> TranslateAsync(string text, string target,
-            string source, string? model, string tone, CancellationToken ct, Action<string>? onPartial = null)
+        public Task<(string Text, string? DetectedLang, string? Explanation)> TranslateAsync(string text, string target,
+            string source, string? model, string tone, CancellationToken ct, Action<string>? onPartial = null, bool explain = false)
         {
-            var request = new PendingGemini { Token = ct, Tone = tone, Text = text, Target = target, Source = source, OnPartial = onPartial };
+            var request = new PendingGemini { Token = ct, Tone = tone, Text = text, Target = target, Source = source, OnPartial = onPartial, Explain = explain };
             Requests.Add(request);
             FirstRequest.TrySetResult(request);
             return request.Answer.Task;
@@ -162,7 +166,7 @@ public sealed class WindowTranslationTests(WindowDispatcher dispatcher)
 
         var request = await h.Gemini.FirstRequest.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal("Hello", request.Text);
-        request.Answer.SetResult(("Hallo", "EN"));
+        request.SetResult("Hallo", "EN");
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         Assert.Equal("Hallo", h.Window.TgtBox.Text);
         Assert.Single(h.Gemini.Requests);
@@ -178,7 +182,7 @@ public sealed class WindowTranslationTests(WindowDispatcher dispatcher)
         var request = Assert.Single(h.Gemini.Requests);
         Assert.Equal(text, request.Text);
         Assert.Equal(text.Length, h.Window.SrcBox.CaretIndex);
-        request.Answer.SetResult((translation, "EN"));
+        request.SetResult(translation, "EN");
         await run;
 
         await h.Window.TranslateClipboardTextAsync(text);
@@ -323,7 +327,7 @@ public sealed class WindowTranslationTests(WindowDispatcher dispatcher)
             case "stop": h.Window.StopBackgroundWork(); break;
         }
         var cancelled = request.Token.IsCancellationRequested;
-        request.Answer.SetResult(("Old answer", "DE"));
+        request.SetResult("Old answer", "DE");
         await run;
 
         Assert.True(cancelled);
@@ -373,7 +377,7 @@ public sealed class WindowTranslationTests(WindowDispatcher dispatcher)
         var run = h.Start(text);
         var request = Assert.Single(h.Gemini.Requests);
         Assert.Equal((text, target, source), (request.Text, request.Target, request.Source));
-        request.Answer.SetResult((translation, source.ToUpperInvariant()));
+        request.SetResult(translation, source.ToUpperInvariant());
         await run;
         Assert.Equal(translation, h.Window.TgtBox.Text);
         Assert.Equal(targetName, h.Window.TgtCombo.SelectedItem);
@@ -397,7 +401,7 @@ public sealed class WindowTranslationTests(WindowDispatcher dispatcher)
         h.Window.TgtCombo.SelectedItem = DeepLApi.TgtLangs.First(kv => kv.Value == target).Key;
         var run = h.Start(text);
         var request = Assert.Single(h.Gemini.Requests);
-        request.Answer.SetResult((translation, detected));
+        request.SetResult(translation, detected);
         await run;
         Assert.Single(h.Gemini.Requests);
         Assert.Equal(translation, h.Window.TgtBox.Text);
@@ -412,7 +416,7 @@ public sealed class WindowTranslationTests(WindowDispatcher dispatcher)
         // Setting the whole text at once is what a paste does.
         h.Window.SrcBox.Text = "This sentence was pasted in one piece.";
         var request = Assert.Single(h.Gemini.Requests);
-        request.Answer.SetResult(("Dieser Satz wurde am Stück eingefügt.", "EN"));
+        request.SetResult("Dieser Satz wurde am Stück eingefügt.", "EN");
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         Assert.Equal("Dieser Satz wurde am Stück eingefügt.", h.Window.TgtBox.Text);
     });
@@ -442,7 +446,7 @@ public sealed class WindowTranslationTests(WindowDispatcher dispatcher)
         // Check before yielding: the one-second typing timer cannot have fired yet.
         var request = Assert.Single(h.Gemini.Requests);
         Assert.Equal(text, request.Text);
-        request.Answer.SetResult(("Übersetzung", "EN"));
+        request.SetResult("Übersetzung", "EN");
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         Assert.Equal("Übersetzung", h.Window.TgtBox.Text);
         await h.Window.TranslateAsync();
@@ -470,10 +474,10 @@ public sealed class WindowTranslationTests(WindowDispatcher dispatcher)
         using var h = new Harness(gemini: true);
         h.Window.TgtCombo.SelectedItem = "Deutsch";
         var run = h.Start("Hallo Welt");
-        h.Gemini.Requests[0].Answer.SetResult(("Hallo Welt", "DE"));
+        h.Gemini.Requests[0].SetResult("Hallo Welt", "DE");
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         Assert.Equal(2, h.Gemini.Requests.Count);
-        h.Gemini.Requests[1].Answer.SetResult(("Hello world", "DE"));
+        h.Gemini.Requests[1].SetResult("Hello world", "DE");
         await run;
         Assert.Equal("Hello world", h.Window.TgtBox.Text);
         Assert.Equal("Englisch (US)", h.Window.TgtCombo.SelectedItem);
@@ -503,7 +507,7 @@ public sealed class WindowTranslationTests(WindowDispatcher dispatcher)
         h.Gemini.Requests[0].Answer.SetException(new UnusableReplyException());
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         Assert.Equal(2, h.Gemini.Requests.Count);
-        h.Gemini.Requests[1].Answer.SetResult(("Baby, tu mir nicht weh", "EN"));
+        h.Gemini.Requests[1].SetResult("Baby, tu mir nicht weh", "EN");
         await run;
         Assert.Equal("Baby, tu mir nicht weh", h.Window.TgtBox.Text);
     });
@@ -541,7 +545,7 @@ public sealed class WindowTranslationTests(WindowDispatcher dispatcher)
         var request = Assert.Single(h.Gemini.Requests);
         Assert.Equal("formal", request.Tone);
         Assert.Equal("formal", h.Settings.GeminiTone);
-        request.Answer.SetResult(("Hallo Welt", "EN"));
+        request.SetResult("Hallo Welt", "EN");
         await run;
         Assert.Equal("Hallo Welt", h.Window.TgtBox.Text);
         Assert.Contains("Gemini", h.Window.StatusText.Text);
@@ -573,7 +577,7 @@ public sealed class WindowTranslationTests(WindowDispatcher dispatcher)
         using var h = new Harness(gemini: true);
         h.Window.TgtCombo.SelectedItem = "Deutsch";
         var run = h.Start("Hallo Welt");
-        Assert.Single(h.Gemini.Requests).Answer.SetResult(("Hello world", "DE"));
+        Assert.Single(h.Gemini.Requests).SetResult("Hello world", "DE");
         await run;
         Assert.Single(h.Gemini.Requests);
         Assert.Equal("Englisch (US)", h.Window.TgtCombo.SelectedItem);
@@ -586,7 +590,7 @@ public sealed class WindowTranslationTests(WindowDispatcher dispatcher)
         h.Window.SrcCombo.SelectedItem = "Englisch";
         h.Window.TgtCombo.SelectedItem = "Deutsch";
         var run = h.Start("This is a long enough sentence to trigger paste detection.");
-        Assert.Single(h.Gemini.Requests).Answer.SetResult(("Das ist ein langer genuger Satz für die Erkennung.", "EN"));
+        Assert.Single(h.Gemini.Requests).SetResult("Das ist ein langer genuger Satz für die Erkennung.", "EN");
         await run;
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
 
@@ -662,5 +666,24 @@ public sealed class WindowTranslationTests(WindowDispatcher dispatcher)
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         Assert.Empty(h.Window.TgtBox.Text);
         Assert.True(h.Window.CopyBtn.IsEnabled);
+    });
+
+    [Fact]
+    public Task word_explanation_card_shows_for_word_and_hides_on_clear_or_deepl() => dispatcher.Run(async () =>
+    {
+        using var h = new Harness(gemini: true);
+        var run = h.Start("Standstreifen");
+        var req = Assert.Single(h.Gemini.Requests);
+        Assert.True(req.Explain);
+        req.SetResult("hard shoulder", "DE", "Befestigter Seitenstreifen auf Autobahnen für Pannenfälle.");
+        await run;
+
+        Assert.Equal("hard shoulder", h.Window.TgtBox.Text);
+        Assert.Equal(Visibility.Visible, h.Window.NoteCard.Visibility);
+        Assert.Equal("Befestigter Seitenstreifen auf Autobahnen für Pannenfälle.", h.Window.NoteBox.Text);
+
+        h.Window.ClassicRb.IsChecked = true;
+        Assert.Equal(Visibility.Collapsed, h.Window.NoteCard.Visibility);
+        Assert.Empty(h.Window.NoteBox.Text);
     });
 }

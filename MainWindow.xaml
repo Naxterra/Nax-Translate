@@ -169,27 +169,53 @@
                 </Grid>
             </Border>
 
-            <!-- Translation -->
-            <Border Grid.Column="2" Style="{StaticResource Card}" Background="{StaticResource CardFillAlt}">
-                <Grid>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="*"/>
-                        <RowDefinition Height="Auto"/>
-                    </Grid.RowDefinitions>
-                    <TextBox x:Name="TgtBox"
-                             AcceptsReturn="True" TextWrapping="Wrap" IsReadOnly="True"
-                             VerticalScrollBarVisibility="Auto"/>
-                    <Button x:Name="CopyBtn" Grid.Row="1" HorizontalAlignment="Right"
-                            Margin="0,0,8,8" Padding="12,5" Click="Copy_Click">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="&#xE8C8;" FontFamily="{StaticResource IconFont}" FontSize="13"
-                                       VerticalAlignment="Center" Margin="0,0,8,0"/>
-                            <TextBlock x:Name="CopyLabel" Text="Kopieren" FontWeight="SemiBold"
-                                       VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </Button>
-                </Grid>
-            </Border>
+            <!-- Translation and optional word explanation -->
+            <Grid Grid.Column="2">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <Border Grid.Row="0" Style="{StaticResource Card}" Background="{StaticResource CardFillAlt}">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+                        <TextBox x:Name="TgtBox"
+                                 AcceptsReturn="True" TextWrapping="Wrap" IsReadOnly="True"
+                                 VerticalScrollBarVisibility="Auto"/>
+                        <Button x:Name="CopyBtn" Grid.Row="1" HorizontalAlignment="Right"
+                                Margin="0,0,8,8" Padding="12,5" Click="Copy_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xE8C8;" FontFamily="{StaticResource IconFont}" FontSize="13"
+                                           VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                <TextBlock x:Name="CopyLabel" Text="Kopieren" FontWeight="SemiBold"
+                                           VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                    </Grid>
+                </Border>
+
+                <Border x:Name="NoteCard" Grid.Row="1" Margin="0,10,0,0"
+                        Style="{StaticResource Card}" Background="{StaticResource CardFillAlt}"
+                        Visibility="Collapsed">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+                        <TextBlock x:Name="NoteHeader" Grid.Row="0" Text="Bedeutung"
+                                   Margin="16,10,16,0" FontSize="11" FontWeight="SemiBold"
+                                   Foreground="{StaticResource Accent}"/>
+                        <TextBox x:Name="NoteBox" Grid.Row="1"
+                                 IsReadOnly="True" TextWrapping="Wrap" MaxHeight="140"
+                                 VerticalScrollBarVisibility="Auto"
+                                 FontSize="13" Padding="16,6,16,12"
+                                 Foreground="{StaticResource FgSecondary}"/>
+                    </Grid>
+                </Border>
+            </Grid>
         </Grid>
 
         <!-- ═══ Status line ═══ -->

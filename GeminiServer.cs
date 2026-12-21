@@ -83,8 +83,8 @@ public sealed class GeminiServer : IGeminiClient
     const int MaxCacheEntries = 32;
     const int MaxCacheChars = 100_000;
 
-    readonly record struct CacheKey(string Text, string Target, string Source, string Model, string Tone);
-    readonly record struct CacheEntry(CacheKey Key, string Translation, string? DetectedLang, int Chars);
+    readonly record struct CacheKey(string Text, string Target, string Source, string Model, string Tone, bool Explain);
+    readonly record struct CacheEntry(CacheKey Key, string Translation, string? DetectedLang, string? Explanation, int Chars);
 
     // A session started ahead of time on the current connection, with its model already set, so a
     // translation does not wait for the agy CLI to start the session's worker process.
@@ -135,7 +135,7 @@ public sealed class GeminiServer : IGeminiClient
         connection?.Dispose();
     }
 
-    bool TryGetCached(CacheKey key, out (string Text, string? DetectedLang) value)
+    bool TryGetCached(CacheKey key, out (string Text, string? DetectedLang, string? Explanation) value)
     {
         lock (_state)
         {
@@ -144,7 +144,7 @@ public sealed class GeminiServer : IGeminiClient
                 if (node.Value.Key != key) continue;
                 _cache.Remove(node);
                 _cache.AddLast(node);
-                value = (node.Value.Translation, node.Value.DetectedLang);
+                value = (node.Value.Translation, node.Value.DetectedLang, node.Value.Explanation);
                 return true;
             }
         }
@@ -152,9 +152,9 @@ public sealed class GeminiServer : IGeminiClient
         return false;
     }
 
-    void RememberCached(CacheKey key, string translation, string? detectedLang, CancellationToken generation)
+    void RememberCached(CacheKey key, string translation, string? detectedLang, string? explanation, CancellationToken generation)
     {
-        var chars = key.Text.Length + translation.Length;
+        var chars = key.Text.Length + translation.Length + (explanation?.Length ?? 0);
         if (chars > MaxCacheChars) return;
         lock (_state)
         {
@@ -166,7 +166,7 @@ public sealed class GeminiServer : IGeminiClient
                 _cache.Remove(node);
                 break;
             }
-            _cache.AddLast(new CacheEntry(key, translation, detectedLang, chars));
+            _cache.AddLast(new CacheEntry(key, translation, detectedLang, explanation, chars));
             _cacheChars += chars;
             while (_cache.Count > MaxCacheEntries || _cacheChars > MaxCacheChars)
             {
@@ -370,14 +370,15 @@ public sealed class GeminiServer : IGeminiClient
         finally { _gate.Release(); }
     }
 
-    public async Task<(string Text, string? DetectedLang)> TranslateAsync(string text, string target,
-        string source, string? model, string tone, CancellationToken ct, Action<string>? onPartial = null)
+    public async Task<(string Text, string? DetectedLang, string? Explanation)> TranslateAsync(string text, string target,
+        string source, string? model, string tone, CancellationToken ct, Action<string>? onPartial = null, bool explain = false)
     {
         ct.ThrowIfCancellationRequested();
         if (text.Length > DeepLApi.MaxChars) throw new ArgumentException($"Text exceeds {DeepLApi.MaxChars} characters.", nameof(text));
         model = NormalizeModel(model);
         tone = TranslationPrompt.NormalizeTone(tone);
-        var cacheKey = new CacheKey(text, target, source, model, tone);
+        var effectiveExplain = explain && TranslationPrompt.IsWordOrPhrase(text);
+        var cacheKey = new CacheKey(text, target, source, model, tone, effectiveExplain);
         if (TryGetCached(cacheKey, out var cached)) return cached;
 
         var generation = Generation;
@@ -428,7 +429,7 @@ public sealed class GeminiServer : IGeminiClient
                 result = await connection.RequestAsync("session/prompt", new
                 {
                     sessionId,
-                    prompt = new[] { new { type = "text", text = TranslationPrompt.BuildPrompt(text, target, source, tone) } },
+                    prompt = new[] { new { type = "text", text = TranslationPrompt.BuildPrompt(text, target, source, tone, effectiveExplain) } },
                 }, timeoutToken);
             }
             finally
@@ -439,9 +440,9 @@ public sealed class GeminiServer : IGeminiClient
             var answer = CollectAnswer(sessionId, connection.TakeNotifications(), connection.AgentAskedForSomething);
             if (!result.TryGetProperty("stopReason", out var stop) || stop.GetString() != "end_turn")
                 throw new Exception(Loc.StatusGeminiFailed);
-            var parsed = TranslationPrompt.ParseReply(answer);
+            var parsed = TranslationPrompt.ParseReplyWithNote(answer);
             translated = true;
-            RememberCached(cacheKey, parsed.Text, parsed.DetectedLang, generation);
+            RememberCached(cacheKey, parsed.Text, parsed.DetectedLang, parsed.Explanation, generation);
             return parsed;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested && !generation.IsCancellationRequested)
