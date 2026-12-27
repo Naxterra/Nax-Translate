@@ -78,6 +78,7 @@ public partial class App : Application
         _mutex = new Mutex(true, "Nax-Translate-7F3A", out bool first);
         if (!first)
         {
+            AllowSetForegroundWindow(ASFW_ANY);
             SendToRunningApp(ShowCommand);
             Shutdown();
             return;
@@ -212,5 +213,9 @@ public partial class App : Application
             ? new System.Drawing.Icon(info.Stream, Forms.SystemInformation.SmallIconSize)
             : System.Drawing.SystemIcons.Application;
     }
+
+    const int ASFW_ANY = -1;
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool AllowSetForegroundWindow(int dwProcessId);
 }
 

@@ -949,12 +949,13 @@ public partial class MainWindow : Window
 
     internal void ShowForUser()
     {
+        IntPtr hwnd;
         _restoring = true;
         try
         {
             // Restore the Win32 window state before and after Show() so WM_SIZE(SIZE_MINIMIZED)
             // never re-hides a tray-minimized window via OnStateChanged.
-            var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+            hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
             if (hwnd != IntPtr.Zero && IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
             if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
             if (!IsVisible) Show();
@@ -965,16 +966,44 @@ public partial class MainWindow : Window
         }
         finally { _restoring = false; }
 
-        if (Activate() || Topmost) return;
+        if (hwnd != IntPtr.Zero) BringToForeground(hwnd);
+        else Activate();
+    }
 
-        // Windows can decline focus when another app received Ctrl+C. Raise this window
-        // for the explicit open action, then return it to the normal Z-order.
-        try
+    void BringToForeground(IntPtr hwnd)
+    {
+        // Never leave the window in the always-on-top Z-order band.
+        if (Topmost) Topmost = false;
+
+        if (Activate() && GetForegroundWindow() == hwnd) return;
+
+        // Windows declines SetForegroundWindow when another app just processed Ctrl+C.
+        // Temporarily attach to the current foreground thread's input queue so activation
+        // genuinely transfers to this window. Raising the window with Topmost without
+        // transferring foreground focus leaves it stuck in front when the user clicks back
+        // into the already-active app.
+        var fgHwnd = GetForegroundWindow();
+        if (fgHwnd != IntPtr.Zero && fgHwnd != hwnd && !IsHungAppWindow(fgHwnd))
         {
-            Topmost = true;
-            Activate();
+            var fgThread  = GetWindowThreadProcessId(fgHwnd, out _);
+            var ourThread = GetCurrentThreadId();
+            if (fgThread != 0 && fgThread != ourThread && AttachThreadInput(fgThread, ourThread, true))
+            {
+                try
+                {
+                    BringWindowToTop(hwnd);
+                    SetForegroundWindow(hwnd);
+                    Activate();
+                }
+                finally
+                {
+                    AttachThreadInput(fgThread, ourThread, false);
+                }
+                return;
+            }
         }
-        finally { Topmost = false; }
+
+        SetForegroundWindow(hwnd);
     }
 
     const int SW_RESTORE = 9;
@@ -982,6 +1011,20 @@ public partial class MainWindow : Window
     static extern bool IsIconic(IntPtr hwnd);
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern bool ShowWindow(IntPtr hwnd, int command);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern IntPtr GetForegroundWindow();
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool BringWindowToTop(IntPtr hwnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool SetForegroundWindow(IntPtr hwnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool IsHungAppWindow(IntPtr hwnd);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern uint GetCurrentThreadId();
 
     // Called by App when Ctrl+C+C fires.
     public void OnCtrlCC()

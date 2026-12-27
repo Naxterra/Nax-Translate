@@ -686,4 +686,20 @@ public sealed class WindowTranslationTests(WindowDispatcher dispatcher)
         Assert.Equal(Visibility.Collapsed, h.Window.NoteCard.Visibility);
         Assert.Empty(h.Window.NoteBox.Text);
     });
+
+    [Fact]
+    public Task show_for_user_restores_window_without_leaving_topmost_enabled() => dispatcher.Run(() =>
+    {
+        using var h = new Harness();
+        h.Window.Topmost = true;
+        h.Window.WindowState = WindowState.Minimized;
+
+        h.Window.ShowForUser();
+
+        Assert.Equal(WindowState.Normal, h.Window.WindowState);
+        Assert.True(h.Window.IsVisible);
+        Assert.False(h.Window.Topmost);
+        h.Window.Hide();
+        return Task.CompletedTask;
+    });
 }
